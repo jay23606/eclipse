@@ -169,11 +169,24 @@ async fn a_goal_is_worked_turn_by_turn_and_stops_on_a_done_answer() {
     assert_eq!(fx.stub.judgements.load(Ordering::SeqCst), 3);
 
     // The continuation prompt names the goal, and the second turn's request carries the first.
+    //
+    // `#2673`: the assertion used to be `bodies.iter().any(...)`, over every body the stub saw —
+    // and the judge requests embed the reply too (`goals.rs` asserts exactly that a little
+    // further down), so three judgements satisfied it while the turn requests carried nothing.
+    // Filter the judgement bodies out and read the *turn* requests: the second one has to carry
+    // the first turn's answer, and it is the only thing that proves a goal turn is not replaying
+    // an empty transcript.
     let bodies = fx.stub.seen.lock().unwrap().clone();
     assert!(prompts[1].contains("ship the release"), "{}", prompts[1]);
+    let turn_bodies: Vec<&String> = bodies.iter().filter(|b| !b.contains("GOAL:")).collect();
     assert!(
-        bodies.iter().any(|b| b.contains("still working on it")),
-        "a later request carries an earlier turn's answer"
+        turn_bodies.len() > 1,
+        "the test is about a second turn's request: {} bodies without a judgement",
+        turn_bodies.len()
+    );
+    assert!(
+        turn_bodies[1..].iter().all(|b| b.contains("still working on it")),
+        "every later *turn* request carries the earlier turn's answer, not just a judge's: {turn_bodies:?}"
     );
     drop(fx.dir);
 }
