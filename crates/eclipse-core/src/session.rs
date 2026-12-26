@@ -8599,6 +8599,59 @@ mod tests {
         assert!(rows[0].is_open(now + 10 * 365 * 24 * 3600 * 1000));
     }
 
+    /// `#2637`: the read-modify-write of a route's health runs under the store's own lock, so two
+    /// concurrent failures advance the ladder **once each** instead of both reading `fails = 0`.
+    ///
+    /// The router used to read the row, wait on the network call and write the result back, so two
+    /// runs sharing `sessions.db` (the gateway agent and a `delegate`/cron probe) both saw
+    /// `trips = 1` and both wrote `trips = 2` — skipping a rung — and a late failure could
+    /// overwrite a success that had just cleared the row.
+    #[test]
+    fn a_route_health_transition_is_one_lock_and_two_runs_do_not_lose_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = crate::route_health::now_ms();
+        let policy = crate::router::HealthPolicy {
+            soft_trip_after: 1,
+            cooldown_secs: 0,
+        };
+        let log: std::sync::Arc<dyn crate::router::HealthLog> = std::sync::Arc::new(store.clone());
+
+        // Two failures that both read the row before either wrote: the ladder must count two, not
+        // one, and the second failure must see the first.
+        let fail = |log: &dyn crate::router::HealthLog| {
+            log.fail(
+                "pc1",
+                crate::route_health::Bench::Transient,
+                now,
+                "HTTP 503",
+                policy,
+                None,
+            );
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| fail(log.as_ref()));
+            }
+        });
+
+        let row = store.route_health("pc1").unwrap();
+        assert_eq!(
+            row.trips, 2,
+            "two failures are two rungs, even when they race: {row:?}"
+        );
+        assert_eq!(row.fails, 2, "and both are counted: {row:?}");
+        assert!(row.is_open(now), "the route is benched: {row:?}");
+
+        // And a success after them clears the row, not merges with it — the next read is a
+        // never-failed route.
+        log.write(&crate::route_health::after_success_named("pc1"));
+        assert!(
+            store.route_healths().unwrap().is_empty(),
+            "a success deletes the row rather than writing zeroes"
+        );
+    }
+
     /// `#2426`: a pin holds a route *name* and a model *name* and never a credential. The row is
     /// read straight out of SQLite here — if a secret ever reached it, this is what would see it.
     #[test]

@@ -17841,6 +17841,134 @@ memory = {memory:?}
         );
     }
 
+    /// `#2615`: after a fallback hop the numbers a turn reports describe the route that
+    /// **answered**, not the one the run started on.
+    ///
+    /// `window_key` and `stated_window` both read `effective_cfg()`, which resolves route 0 —
+    /// the starting route — so a hop left the turn's bar, its `window_tokens` and every refusal
+    /// it filed describing the wrong endpoint. The run's own router is the only thing that knows
+    /// a hop happened, so it rides in a task-local and the readings follow it.
+    #[tokio::test]
+    async fn a_fallback_hop_reports_the_window_of_the_route_that_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = Scripted::new(vec![Message::assistant("answered by the second route")]);
+        struct Down;
+        #[async_trait]
+        impl ChatProvider for Down {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Err(Error::Provider(crate::error::ProviderFailure::Transport {
+                    url: "http://127.0.0.1:1/main".into(),
+                    message: "connection refused".into(),
+                    sent: false,
+                }))
+            }
+        }
+        let down: Arc<dyn ChatProvider> = Arc::new(Down);
+        let a = agent(Arc::clone(&second), dir.path(), 10).with_routes(
+            vec![
+                AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        window_tokens: 100_000,
+                        ..Default::default()
+                    },
+                    provider: down,
+                },
+                AgentRoute {
+                    name: "second".into(),
+                    label: "second".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "second-model".into(),
+                        base_url: "http://127.0.0.1:1/second".into(),
+                        window_tokens: 200_000,
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(&second) as Arc<dyn ChatProvider>,
+                },
+            ],
+            crate::config::ChainSource::Fallback,
+        );
+        let session = seeded(&a, "hello");
+        let windows = std::sync::Mutex::new(Vec::<usize>::new());
+        let seen = |e: AgentEvent| {
+            if let AgentEvent::TurnStats { reading, .. } = e {
+                windows.lock().unwrap().push(reading.denominator);
+            }
+        };
+        a.run(Some(&session), "hi", &DenyAll, &seen).await.unwrap();
+
+        let said = windows.lock().unwrap().clone();
+        assert!(
+            said.contains(&200_000),
+            "the answering route's window is what the turn reported: {said:?}"
+        );
+        assert!(
+            !said.contains(&100_000),
+            "and the route that failed is not the one it described: {said:?}"
+        );
+        // The stored cost row is the same number: one reading, one answer.
+        let rows = a.store().turn_routes(&session).unwrap();
+        assert_eq!(
+            rows[0].served_by, "second",
+            "the fallback answered: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].window_tokens,
+            Some(200_000),
+            "the hop moved the window the row is filed under: {rows:?}"
+        );
+    }
+
+    /// `#2614`: an off-chain pinned route records its failures in the same store the chain does,
+    /// so `eclipse route health` and `doctor` do not call a dead pinned route healthy.
+    #[tokio::test]
+    async fn an_off_chain_route_records_its_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let chain = |name: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                model: format!("{name}-model"),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let a = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(
+                vec![chain("main"), chain("second")],
+                crate::config::ChainSource::Fallback,
+            )
+            .with_off_chain(vec![crate::config::NamedRoute {
+                name: "ovms".into(),
+                label: "ovms".into(),
+                max_parallel: None,
+                group: None,
+                config: crate::config::ProviderConfig {
+                    model: "ovms-model".into(),
+                    base_url: "http://127.0.0.1:1/ovms".into(),
+                    soft_trip_after: 1,
+                    // No retry: the test is about the one failure reaching the health row, not
+                    // about a backoff ladder against a port nothing listens on.
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            }]);
+        a.set_route(Some("ovms")).expect("the route exists");
+        let session = seeded(&a, "hello");
+        let err = a.run(Some(&session), "hi", &DenyAll, &|_| {}).await;
+        assert!(err.is_err(), "the pinned route is down: {err:?}");
+
+        let row = a.store().route_health("ovms").unwrap();
+        assert!(
+            row.trips >= 1 && row.last_error.is_some(),
+            "the off-chain route's failure is on record, not invisible: {row:?}"
+        );
+    }
+
     /// `#2425`: a turn that reaches a provider leaves a routing row, and the row names where
     /// the turn started, who served it and what it cost — the answer to "which model served
     /// session X turn N" as a query rather than an inference from `window_tokens`.

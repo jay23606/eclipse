@@ -762,6 +762,57 @@ mod tests {
         );
     }
 
+    /// `#2654`: `eclipse gateway restart` loads the environment the installed unit pins.
+    ///
+    /// `install --profile work` writes `Environment="ECLIPSE_PROFILE=work"` into the unit, and a
+    /// `restart` run from a shell that did not repeat the flag loaded the *default* config and
+    /// reported the default store's session count and shape.
+    #[test]
+    fn the_units_environment_is_applied_unless_this_process_already_states_one() {
+        let text = unit_text(
+            Path::new("/usr/local/bin/eclipse-gateway"),
+            Path::new("/home/x/.eclipse/docs/USER.md"),
+            &service_env(Some("work"), Some(Path::new("/srv/eclipse/work.toml"))),
+        );
+
+        // Nothing set here: the unit's own pin is what the loader will read.
+        let pins = unit_environment_pins(&text, |_| None);
+        assert_eq!(
+            pins,
+            vec![
+                ("ECLIPSE_PROFILE".to_string(), "work".to_string()),
+                (
+                    "ECLIPSE_CONFIG".to_string(),
+                    "/srv/eclipse/work.toml".to_string()
+                ),
+            ],
+            "the unit is the only record of what the gateway serves"
+        );
+
+        // A caller who set the variable themselves keeps it: the unit is the fallback, not an
+        // override — `ECLIPSE_PROFILE=lab eclipse gateway restart` still counts lab's store.
+        let stated = |key: &str| match key {
+            "ECLIPSE_PROFILE" => Some("lab".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            unit_environment_pins(&text, stated),
+            vec![(
+                "ECLIPSE_CONFIG".to_string(),
+                "/srv/eclipse/work.toml".to_string()
+            )],
+            "only the variable this process did not state comes from the unit"
+        );
+
+        // A plain install pins nothing at all, so nothing is applied.
+        let plain = unit_text(
+            Path::new("/usr/local/bin/eclipse-gateway"),
+            Path::new("/home/x/.eclipse/docs/USER.md"),
+            &[],
+        );
+        assert!(unit_environment_pins(&plain, |_| None).is_empty());
+    }
+
     /// `#2282`: `is-enabled` on a machine where systemctl exists but the user bus does not prints
     /// nothing and exits non-zero. Read as `disabled`, that sent a person to `enable` a unit whose
     /// enablement was never observed; the word has to be systemd's own before it is an answer.
