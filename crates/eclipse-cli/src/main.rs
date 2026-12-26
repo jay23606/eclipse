@@ -3448,6 +3448,31 @@ fn doctor_command(
                 )
                 .fix("fix that line, or `eclipse config init` into a scratch directory and copy what you need"),
             );
+            // `#2609`: an allowlist naming an interpreter is refused at load, so the row above is
+            // "does not load" and stops there. This names the entry and what to do about it while
+            // the file still refuses to open — the same verdict `config check` gives.
+            let text = read_config_text(&path).unwrap_or_default();
+            let bad = eclipse_core::tools_allowlist::check_config_text(&text);
+            if !bad.is_empty() {
+                findings.push(
+                    Finding::new(
+                        Level::Problem,
+                        "shell",
+                        format!(
+                            "shell_allowlist names {}: an allow rule for a program whose flags \
+                             are a command is not a restriction",
+                            bad.iter()
+                                .map(|b| format!("`{}` ({})", b.entry, b.refusal.why()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    )
+                    .fix(
+                        "remove it from [tools] shell_allowlist: until it is gone the config does \
+                         not load",
+                    ),
+                );
+            }
             None
         }
     };
@@ -5066,7 +5091,51 @@ async fn real_main() -> Result<()> {
                 }
             }
             ConfigCmd::Check { strict, json } => {
-                let cfg = load_config(&cli)?;
+                // `#2609`: an allowlist naming an interpreter is refused at load, so `?` here
+                // would print the load error and stop — no finding, no fix line. The entry is
+                // named and given a fix instead, which is what an install that already carries
+                // such a list needs to read.
+                let cfg = match load_config(&cli) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        let path = config_target(&cli)?;
+                        let text = read_config_text(&path).unwrap_or_default();
+                        let bad = eclipse_core::tools_allowlist::check_config_text(&text);
+                        if bad.is_empty() {
+                            return Err(e);
+                        }
+                        if json {
+                            let rows: Vec<serde_json::Value> = bad
+                                .iter()
+                                .map(|b| {
+                                    serde_json::json!({
+                                        "kind": "shell-allowlist-refusal",
+                                        "table": "tools",
+                                        "key": "shell_allowlist",
+                                        "entry": b.entry,
+                                        "program": b.program,
+                                        "why": b.refusal.why(),
+                                        "fix": "remove the entry from [tools] shell_allowlist; until it is gone the config does not load",
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::Value::Array(rows));
+                        } else {
+                            for b in &bad {
+                                println!("{} {}", style.yellow("warn:"), b.message());
+                            }
+                            println!(
+                                "  {} remove the entry from [tools] shell_allowlist; until it is \
+                                 gone the config does not load",
+                                style.dim("fix:")
+                            );
+                        }
+                        if *strict {
+                            std::process::exit(1);
+                        }
+                        return Ok(());
+                    }
+                };
                 let code = check_config(&cfg, &cli, &style, *strict, *json).await?;
                 if code != 0 {
                     std::process::exit(code);

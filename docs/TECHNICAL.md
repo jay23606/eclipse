@@ -5157,7 +5157,12 @@ mitigated and not tested.
   `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token
   must equal an allowlist entry exactly and the program is executed **directly** (no
   shell, resolved through `PATH`). Arguments are unrestricted, so an allowlisted program
-  such as `git` or `find` may still do things you did not intend.
+  such as `git` or `find` may still do things you did not intend. `#2609`: an entry that names a
+  program whose flags are a command — an interpreter (`python3`), a launcher (`env`, `xargs`,
+  `find`, `sudo`), a package manager (`npm`, `cargo`), a hook runner or a destructive tool — is
+  **refused at load** by `tools_allowlist::check_list`. Nothing inspects the arguments: this is
+  the cheap half that closes the outright hole, not a shell parser (`risk.rs` reasons out why
+  this tree will not write a second bash).
 - **Timeout** (`shell_timeout_secs`): on Unix the child is started in its **own process
   group**; on timeout the group gets `SIGTERM`, a 2-second grace period, then `SIGKILL`.
   A guard also `SIGKILL`s the group if the run is cancelled/dropped. A child that calls

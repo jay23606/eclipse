@@ -2709,6 +2709,41 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
     }
+    // `#2609`: the allowlist is a promise about which programs run, so an entry that names an
+    // interpreter turns the promise inside out. A finding rather than a panic: an install that
+    // already carries such a list must still open, and `config check` says the same thing.
+    let bad = crate::tools_allowlist::check_list(&cfg.tools.shell_allowlist);
+    if !bad.is_empty() {
+        let named: Vec<String> = bad.iter().map(|b| format!("`{}`", b.entry)).collect();
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "shell",
+                format!(
+                    "shell_allowlist names {}, so the allowlist grants {} — an allow rule for a \
+                     program whose flags are a command is not a restriction",
+                    named.join(", "),
+                    bad.iter()
+                        .map(|b| b.refusal.why())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            )
+            .fix(
+                "remove the entry from [tools] shell_allowlist, and narrow the toolset another way \
+                 (a `[tools] shell = \"ask\"` policy, or a wrapper script the list can name)",
+            ),
+        );
+    } else if !cfg.tools.shell_allowlist.is_empty() {
+        found.push(Finding::ok(
+            "shell",
+            format!(
+                "shell_allowlist names {} program(s), none an interpreter or launcher",
+                cfg.tools.shell_allowlist.len()
+            ),
+        ));
+    }
+
     // `#1109`: the third thing a user unit inherits nothing of, after the profile and the config —
     // and the only one that decides whether the agent's own tools can find a program at all.
     crate::loginpath::doctor_row(found);
@@ -4168,6 +4203,78 @@ model = "m"
             "the finding says what to do: {:?}",
             warned.fix
         );
+    }
+
+    /// `#2609`: `shell_allowlist = ["python3"]` is refused at load, so an install that already
+    /// carries such a list opens nothing — `doctor` says "does not load" and stops, which is the
+    /// wrong sentence for this. The finding names the entry and the reason, with a `.fix()`, so
+    /// the person is told what to remove rather than left reading a parse error.
+    #[test]
+    fn a_shell_allowlist_naming_an_interpreter_is_a_problem_with_a_fix() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        // Built field by field: `validate` refuses this config at load, which is the whole point.
+        let mut cfg = Config::default();
+        cfg.tools.shell_allowlist = vec!["python3".into()];
+        let findings = check(&cfg, &env);
+        let bad = areas(&findings, "shell")
+            .into_iter()
+            .find(|f| f.detail.contains("shell_allowlist names"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert_eq!(bad.level, Level::Problem);
+        assert!(bad.detail.contains("`python3`"), "{:?}", bad.detail);
+        assert!(
+            bad.detail.contains("runs arbitrary code"),
+            "the reason is in the row, not only in the load error: {:?}",
+            bad.detail
+        );
+        assert!(
+            bad.fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("shell_allowlist")),
+            "the finding names the key to edit: {:?}",
+            bad.fix
+        );
+
+        // A list of ordinary programs says so, and is not a problem.
+        let mut ok = Config::default();
+        ok.tools.shell_allowlist = vec!["echo".into(), "ls".into()];
+        let findings = check(&ok, &env);
+        assert!(
+            !areas(&findings, "shell")
+                .iter()
+                .any(|f| f.level == Level::Problem),
+            "{findings:#?}"
+        );
+
+        // And the shipped empty list has nothing to say at all.
+        let plain = check(&Config::default(), &env);
+        assert!(
+            !areas(&plain, "shell")
+                .iter()
+                .any(|f| f.detail.contains("shell_allowlist")),
+            "{plain:#?}"
+        );
+    }
+
+    /// `#2609`: the raw-text probe is what lets a file that refuses to load still be reported by
+    /// name. It reads the list out of the TOML without loading, and a file that is not TOML at all
+    /// is somebody else's finding.
+    #[test]
+    fn the_allowlist_verdict_is_readable_from_the_file_text() {
+        let bad = crate::tools_allowlist::check_config_text(
+            "[tools]\nshell_allowlist = [\"echo\", \"python3\"]\n",
+        );
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].entry, "python3");
+
+        assert!(crate::tools_allowlist::check_config_text(
+            "[tools]\nshell_allowlist = [\"echo\"]\n"
+        )
+        .is_empty());
+        assert!(crate::tools_allowlist::check_config_text("this is not toml = = =").is_empty());
+        assert!(crate::tools_allowlist::check_config_text("").is_empty());
     }
 
     /// The suggestion the build makes and a machine without `~/.aws` is not a finding: a warning

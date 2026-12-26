@@ -73,6 +73,7 @@ pub mod stream;
 pub mod tasks;
 pub mod token;
 pub mod tools;
+pub mod tools_allowlist;
 pub mod tools_audio;
 pub mod tools_bridge;
 pub mod tools_browser;

@@ -1139,7 +1139,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.browser", "Policy (`allow`/`ask`/`deny`) for all five browser tools; one key because driving a browser is one capability"),
         ("tools.search_files", "Policy (`allow`/`ask`/`deny`) to walk and search workspace files; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.shell", "Policy (`allow`/`ask`/`deny`) to run host commands; `ask` prompts in CLI/web per `shell_ask` and refuses unattended"),
-        ("tools.shell_allowlist", "Program names `shell` may exec directly (no shell/pipes; unlisted refused); `[]` = disabled"),
+        ("tools.shell_allowlist", "Program names `shell` may exec directly (no shell/pipes; unlisted refused; arguments are unrestrained, so an interpreter or launcher here is refused at load); `[]` = disabled"),
         ("tools.shell_ask", "Which `shell` commands prompt under `ask`: `dangerous` (destructive only) or `always` (every command)"),
         ("tools.shell_isolate", "Sandbox for `shell`: `off`, `process` (private PIDs) or `fs` (read-only root); non-`off` requires `bwrap` and refuses without it"),
         ("tools.shell_isolate_hide", "Paths replaced by an empty directory in `fs` mode, so nothing in them can be read"),
