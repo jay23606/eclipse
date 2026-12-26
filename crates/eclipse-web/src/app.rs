@@ -13924,6 +13924,100 @@ mod tests {
         );
     }
 
+    /// `#2679`: the pane's preview must not claim it is showing part of a file the server gave
+    /// whole. The route refuses a file over its cap outright, so a `>= 256 KiB` note was a
+    /// sentence about a cut that cannot happen — reachable only for a file of exactly 262144
+    /// bytes, where it told the person the pane was hiding the rest of a file it had just shown
+    /// in full. Truncation is the server's word now, not a byte count the page reasons about.
+    #[test]
+    fn a_preview_note_never_infers_truncation_from_a_byte_count() {
+        let page = include_str!("index.html");
+        assert!(
+            !page.contains("said.bytes >= 256 * 1024"),
+            "the page no longer guesses at truncation from a byte count"
+        );
+        assert!(
+            page.contains("if (said.truncated) note("),
+            "a partial answer is the server's statement, in a field it sets"
+        );
+    }
+
+    /// `#2678`: one clipboard path in the page, and a copy verb on the surfaces that had none.
+    ///
+    /// The fence had its own copy of the `navigator.clipboard` call with the http:// fallback,
+    /// `copyPath` had a second, and the session menu's `copy id` had neither — on a LAN origin it
+    /// answered `could not copy: TypeError`. One helper now, and the file card, a tool row and the
+    /// pane preview each carry a verb for the text they show.
+    #[test]
+    fn one_clipboard_helper_and_a_copy_verb_on_every_text_surface() {
+        let page = include_str!("index.html");
+        assert_eq!(
+            page.matches("navigator.clipboard.writeText(").count(),
+            1,
+            "the clipboard is written from one place only — a guard, not a call, is the other"
+        );
+        assert!(
+            page.contains("async function copyText(text)"),
+            "the helper is the one path, fallback included"
+        );
+        assert!(
+            page.contains("async function copyText(text)") && page.contains("execCommand('copy')"),
+            "and the plain-http fallback lives inside it"
+        );
+        // The three call sites that used to do their own thing go through it.
+        assert!(
+            page.contains("const ok = await copyText(text);"),
+            "the fence"
+        );
+        assert!(
+            page.contains("const ok = await copyText(id);"),
+            "the session menu"
+        );
+        assert!(
+            page.contains("copyText(path).then((ok) => say("),
+            "the pane's copy path"
+        );
+        // The card's verb list is preview, copy, download.
+        let card = page
+            .find("function fileBox(file, live)")
+            .expect("the delivered-file card");
+        let end = page[card..]
+            .find("function applyFile(")
+            .expect("the end of the card")
+            + card;
+        let body = &page[card..end];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("the card does not carry `{needle}`"))
+        };
+        assert!(
+            at("view.textContent = 'preview'") < at("copyVerb.textContent = 'copy'")
+                && at("copyVerb.textContent = 'copy'") < at("get.textContent = 'download'"),
+            "preview, copy, download — in that order"
+        );
+        assert!(
+            body.contains("box.appendChild(copyVerb);"),
+            "and the copy verb is actually drawn"
+        );
+        // A tool row carries one, labelled by what it copies.
+        assert!(
+            page.contains("bar.appendChild(copyButton(made.label,"),
+            "a tool row's copy control goes through the one helper"
+        );
+        assert!(
+            page.contains("label: 'copy output'")
+                && page.contains("shell: ['command', ['command', 'cmd']]"),
+            "the label names the text that is the call, not the JSON around it"
+        );
+        // The pane's preview header has the verb.
+        assert!(
+            page.contains(
+                "<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden>copy</button>"
+            ),
+            "the workspace preview's header carries the copy verb"
+        );
+    }
+
     /// `#2148`: the probe for a live run is a round trip and `openSession` had no token across it,
     /// so a slow answer drew session A over a pane the person had already moved to B.
     #[test]
