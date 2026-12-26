@@ -313,6 +313,14 @@ tokio::task_local! {
     static SESSION_PIN: Option<crate::session::SessionPin>;
 }
 
+// `#2615`: the router of the run in flight, so the window key, the vision plan, the context
+// reading and the reasoning report describe the route that is *answering* — after a fallback hop
+// that is not the route the run started on. A task-local for the same reason as the pin: two
+// conversations run at once on one gateway, and a hop belongs to the run that took it.
+tokio::task_local! {
+    static RUN_ROUTER: Option<Arc<crate::router::Router>>;
+}
+
 /// What a run talks to: the provider, plus the router behind it when there is one, so the
 /// hops can be read after the run.
 struct RunProvider {
@@ -1845,7 +1853,7 @@ impl Agent {
     /// `[provider]`'s own window — and a named route that states nothing is asked about instead of
     /// being told a number that belongs to another model.
     fn stated_window(&self) -> Option<usize> {
-        if let Some(cfg) = self.effective_cfg() {
+        if let Some(cfg) = self.active_route_cfg() {
             if cfg.window_tokens > 0 {
                 return Some(cfg.window_tokens);
             }
@@ -1859,6 +1867,14 @@ impl Agent {
     /// `[[provider.route]]` tables has exactly this one, which is why the key keeps working for
     /// everyone who wrote it before routes existed.
     fn route_in_force_is_default(&self) -> bool {
+        // `#2615`: a fallback hop puts another route in force, and `[context] window_tokens`
+        // answers for `[provider]` only — the hopped route's own window is the answer.
+        if let Some(router) = Self::run_router() {
+            let current = router.current().to_string();
+            if !current.is_empty() && current != self.route_label() {
+                return false;
+            }
+        }
         match self.chosen() {
             // No chain at all: `[provider]` is the only route there is.
             Chosen::Chain(index) => self
@@ -1912,10 +1928,56 @@ impl Agent {
     /// The key a window belongs to under: the endpoint and the model that answers there. `None`
     /// when neither is known, and then the process-wide atomic is all there is (a hand-built test
     /// agent with no provider config still sets one).
+    ///
+    /// `#2615`: built from the route that is answering *now* (`active_route_cfg`), so a fallback
+    /// hop's context refusal is filed under the fallback's key and not the starting route's.
     fn window_key(&self) -> Option<String> {
-        let cfg = self.effective_cfg()?;
-        let model = self.model().unwrap_or_else(|| cfg.model.clone());
+        let cfg = self.active_route_cfg()?;
+        let model = self.active_model().unwrap_or_else(|| cfg.model.clone());
         Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
+    }
+
+    /// `#2615`: the router of the run in flight, when there is one.
+    fn run_router() -> Option<Arc<crate::router::Router>> {
+        RUN_ROUTER.try_with(|r| r.clone()).ok().flatten()
+    }
+
+    /// `#2615`: the settings of the route answering *right now*.
+    ///
+    /// After a Router hop that is the fallback route, not the one the run started on — the
+    /// window key, the vision decision, the context reading and the reasoning report all describe
+    /// the endpoint the request actually went to.
+    fn active_route_cfg(&self) -> Option<crate::config::ProviderConfig> {
+        if let Some(router) = Self::run_router() {
+            let current = router.current().to_string();
+            if !current.is_empty() && current != self.route_label() {
+                if let Some(route) = self.routes.iter().find(|r| r.name == current) {
+                    return Some(route.config.clone());
+                }
+                if let Some(route) = self.off_chain.iter().find(|r| r.name == current) {
+                    return Some(route.config.clone());
+                }
+            }
+        }
+        self.effective_cfg()
+    }
+
+    /// `#2615`: the model answering right now — the hopped route's own, which is not this agent's
+    /// pick and not route 0's configured model.
+    fn active_model(&self) -> Option<String> {
+        if let Some(router) = Self::run_router() {
+            let current = router.current().to_string();
+            if !current.is_empty() && current != self.route_label() {
+                if let Some(info) = self
+                    .route_infos_all()
+                    .into_iter()
+                    .find(|r| r.name == current)
+                {
+                    return Some(info.model);
+                }
+            }
+        }
+        self.model()
     }
 
     /// The limit this model's endpoint quoted in a refusal, when it quoted one (`#2582`).
@@ -2267,6 +2329,12 @@ impl Agent {
         if cfg.window_tokens > 0 {
             return Some(cfg.window_tokens);
         }
+        // `#2617`: `[context] window_tokens` is the stated window for `[provider]` itself (see
+        // `stated_window`) — probing past it spent a request on a number `context_window()`
+        // ignores during the run.
+        if self.window_tokens > 0 && self.pin_is_default_route(session_id) {
+            return Some(self.window_tokens);
+        }
         let seen = crate::provider::advertised_model(
             &cfg.base_url,
             cfg.api_key.as_deref(),
@@ -2335,6 +2403,21 @@ impl Agent {
     fn pin_key(&self, session_id: &str) -> Option<String> {
         let (cfg, model) = self.pin_probe_target(session_id)?;
         Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
+    }
+
+    /// Whether a session's pin resolves to `[provider]` itself (`#2617`), the one route
+    /// `[context] window_tokens` still answers for — see [`Self::route_in_force_is_default`].
+    fn pin_is_default_route(&self, session_id: &str) -> bool {
+        let Some(pin) = self.store.session_pin(session_id).ok().flatten() else {
+            return false;
+        };
+        match pin.route.as_deref() {
+            None => true,
+            Some(name) => {
+                name == crate::config::DEFAULT_ROUTE
+                    && !self.off_chain.iter().any(|r| r.name == name)
+            }
+        }
     }
 
     /// Where the route chain came from.
@@ -2581,6 +2664,8 @@ impl Agent {
     fn sight_plan(&self, model: &str, pictures: usize, turn_sees: bool) -> crate::vision::Plan {
         // `#942`: the vision decision is about the endpoint that will answer, which may be an
         // off-chain pin rather than a hop in the chain.
+        // `#2615`: and after a fallback hop that is the fallback route, not the one the run
+        // started on — `active_route_name` follows the router.
         let chosen = self.chosen();
         let route = match &chosen {
             Chosen::Chain(index) => self
@@ -2590,8 +2675,14 @@ impl Agent {
                 .unwrap_or(crate::config::DEFAULT_ROUTE),
             Chosen::OffChain(route) => route.name.as_str(),
         };
+        // `#2615`: inside a run the router's current route wins over the pin.
+        let hopped = Self::run_router().map(|r| r.current().to_string());
+        let route = match hopped.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ => route,
+        };
         let profile = self
-            .effective_cfg()
+            .active_route_cfg()
             .and_then(|c| c.profile)
             .unwrap_or_else(|| "openai".into());
         crate::vision::Choice {
@@ -2674,7 +2765,8 @@ impl Agent {
         if pictures == 0 {
             return Ok(());
         }
-        let model = self.model().unwrap_or_else(|| "this model".into());
+        // `#2615`: the answering route's model — after a fallback hop not this agent's pick.
+        let model = self.active_model().unwrap_or_else(|| "this model".into());
         let plan = self.sight_plan(&model, pictures, turn_sees && !force_describe);
         match plan {
             crate::vision::Plan::Native => Ok(()),
@@ -3210,12 +3302,22 @@ impl Agent {
                             e => e,
                         })?,
                     );
-                    let router = Arc::new(crate::router::Router::new(vec![
-                        crate::router::RouterEntry {
+                    let router = Arc::new(
+                        crate::router::Router::new(vec![crate::router::RouterEntry {
                             name: route.name.clone(),
                             provider: Arc::clone(&provider),
-                        },
-                    ])?);
+                        }])?
+                        // `#2614`: the off-chain route records its trips in the same store as the
+                        // chain, or `route health` and `doctor` called a failing route healthy
+                        // while `soft_trip_after` and `cooldown_secs` were ignored.
+                        .with_health(Arc::new(self.store.clone()))
+                        .with_health_policy(
+                            crate::router::HealthPolicy {
+                                soft_trip_after: cfg.soft_trip_after,
+                                cooldown_secs: cfg.cooldown_secs,
+                            },
+                        ),
+                    );
                     return self.wrap_with_cassette(RunProvider {
                         provider: router.clone(),
                         router: Some(router),
@@ -3883,7 +3985,8 @@ impl Agent {
     /// The provider configuration and model the next request would use, for a report.
     fn report_route(&self) -> Option<(crate::config::ProviderConfig, String)> {
         // `#942`: the same resolver `provider_for_run` uses, off-chain pin included.
-        let base = self.effective_cfg()?;
+        // `#2615`: and the same one a fallback hop moves — the report describes the answering route.
+        let base = self.active_route_cfg()?;
 
         let model = self
             .model_override
@@ -4163,7 +4266,8 @@ impl Agent {
         if images.is_empty() {
             return (output, images);
         }
-        let model = self.model().unwrap_or_else(|| "this model".into());
+        // `#2615`: the answering route's model — after a fallback hop not this agent's pick.
+        let model = self.active_model().unwrap_or_else(|| "this model".into());
         match self.sight_plan(&model, images.len(), self.turn_sees(provider)) {
             crate::vision::Plan::Refuse { sentence } => {
                 output.push_str(&format!(
@@ -5399,7 +5503,11 @@ Rules, and an answer that breaks them is thrown away whole:
             "gen_ai.session" = %session_id,
             "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
         );
-        let result = tracing::Instrument::instrument(self.drive(&ctx, &mut turns), invoke).await;
+        let result = tracing::Instrument::instrument(
+            RUN_ROUTER.scope(run_provider.router.clone(), self.drive(&ctx, &mut turns)),
+            invoke,
+        )
+        .await;
         // `#1310`: a turn the judge escalated whole is said once, on the run's own text channel.
         // `AgentEvent::Delta` and not a sentence appended to `RunResult.reply`: the CLI drops the
         // settled message once the answer has streamed, so a sentence on the reply reaches nobody.
@@ -5831,7 +5939,8 @@ impl Agent {
             // and a refusal there used to leave a session whose every later turn found the same
             // picture and refused again, for a question that had nothing to do with it. The plan is
             // pure (a count, the model's capability, the config), so it can be asked before.
-            let model = self.model().unwrap_or_else(|| "this model".into());
+            // `#2615`: the answering route's model — after a fallback hop not this agent's pick.
+            let model = self.active_model().unwrap_or_else(|| "this model".into());
             if let crate::vision::Plan::Refuse { sentence } =
                 self.sight_plan(&model, user.images.len(), self.turn_sees(provider))
             {
@@ -5857,7 +5966,7 @@ impl Agent {
         }
 
         let specs = self.tools.specs();
-        let spec_tokens = if self.context_budget() == 0 {
+        let mut spec_tokens = if self.context_budget() == 0 {
             0
         } else {
             self.tool_spec_tokens()
@@ -5944,8 +6053,14 @@ impl Agent {
         // `#2250`: the arguments of the last successful write to each path. A write that puts back
         // exactly what the write before it put there did not move the world, and the epoch below
         // is a claim that it did.
-        let mut write_args: std::collections::HashMap<std::path::PathBuf, String> =
-            std::collections::HashMap::new();
+        // `#2619`: one payload per path was not enough — a model alternating two payloads
+        // (`A`, `B`, `A`, `B`, …) differed from the write immediately before it every time, so
+        // `write_epoch` advanced every step and the cycle, poll and stall guards never fired. Every
+        // payload already written to a path counts as "putting back".
+        let mut write_args: std::collections::HashMap<
+            std::path::PathBuf,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
         let mut poll_warned: std::collections::HashSet<((String, String), u64)> =
             std::collections::HashSet::new();
         // Whether this run already spent its one retry on a reply that was not the right shape.
@@ -6015,6 +6130,13 @@ impl Agent {
         'turns: while next_turn < budget {
             let turn = next_turn;
             next_turn += 1;
+            // `#2618`: `spec_tokens` was computed once, before the loop, from a `context_budget()`
+            // of 0 — overflow recovery then lowers the window and `continue 'turns`, and the
+            // retry measured the request with zero tool-schema tokens. Refresh it once a budget
+            // exists.
+            if spec_tokens == 0 && self.context_budget() > 0 {
+                spec_tokens = self.tool_spec_tokens();
+            }
             // `#2170`: the counter is how many model turns this run attempted, so it is written
             // here — before any `?` in the iteration can return with a multi-turn run still
             // reporting 0 to `hooks.run_settled`.
@@ -6330,7 +6452,7 @@ impl Agent {
             // it never finishes one after the flag is set.
             // `#942`: the name a `/model` switch or a pinned route put in force, not route 0's
             // configured one — the span must describe the request that was actually sent.
-            let model = self.model().unwrap_or_else(|| "unknown".into());
+            let model = self.active_model().unwrap_or_else(|| "unknown".into());
             let chat = tracing::info_span!(
                 "chat",
                 "gen_ai.system" = "openai",
@@ -7134,8 +7256,13 @@ impl Agent {
                         // a fresh epoch it dodged `cycle_stop` and `poll_stop` exactly as an
                         // unchanged repeat did (`#2250`).
                         let normalized = call_identity(name, &call.function.arguments).1;
-                        let unchanged = write_args.get(&path) == Some(&normalized);
-                        write_args.insert(path.clone(), normalized);
+                        let unchanged = write_args
+                            .get(&path)
+                            .is_some_and(|seen| seen.contains(&normalized));
+                        write_args
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(normalized);
                         scope.writes.push(path);
                         wrote_here = !unchanged;
                     }
@@ -7160,7 +7287,11 @@ impl Agent {
                     if stalled_steps >= STALL_STOP_STEPS {
                         // Past the second N, read after the batch: a turn is never cut in half.
                         stall_stop = true;
-                    } else if !stall_said && stalled_steps >= STALL_STEPS {
+                    } else if !stall_said && stalled_steps >= STALL_STEPS && deferred.is_empty() {
+                        // `#2616`: a batch that also defers exits `AwaitingApproval` below, before
+                        // `stall_warning` is stored — announcing the line and marking `stall_said`
+                        // here dropped it: the front end saw a note the model never would. Say it
+                        // on the turn that can actually carry it.
                         // The line, once. It goes into the transcript as an ordinary `user` row —
                         // the sentence a model can act on — and onto the session's own row as a
                         // journal line, so a gateway log answers "what was it doing" without the

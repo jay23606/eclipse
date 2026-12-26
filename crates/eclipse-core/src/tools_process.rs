@@ -129,6 +129,17 @@ impl ProcessTable {
         }
     }
 
+    /// `#2622`: the one table this process shares.
+    ///
+    /// The module's own doc says the table "lives for the life of the process, not the turn", and
+    /// a registry was built per agent — so a rebuilt agent (a config write on the dashboard, a
+    /// child registry, a subagent) got an empty table and could not see, wait on or kill a job
+    /// its own shell had started. One table, handed to every registry that does not bring its own.
+    pub fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<ProcessTable>> = std::sync::OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Arc::new(ProcessTable::new())))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }

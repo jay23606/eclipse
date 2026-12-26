@@ -903,9 +903,10 @@ impl ToolRegistry {
             Arc::new(crate::diagnostics::Diagnostics::new(root.clone())),
             cfg.diagnostics,
         );
-        // One process table per registry (`#2378`): `shell` starts background jobs into it and
-        // the `process` tool reads, waits on or kills them. Both share the same handle.
-        let processes = std::sync::Arc::new(crate::tools_process::ProcessTable::new());
+        // `#2622`: one process table for the whole process (`ProcessTable::shared`), not one per
+        // registry: `shell` starts background jobs into it and the `process` tool reads, waits on
+        // or kills them — and a registry rebuilt from config must still see the jobs.
+        let processes = crate::tools_process::ProcessTable::shared();
         let shell_timeout = Duration::from_secs(cfg.shell_timeout_secs);
         r.register(
             Arc::new(Shell {

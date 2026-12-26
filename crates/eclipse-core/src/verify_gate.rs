@@ -78,6 +78,13 @@ pub struct Budget {
     /// The recipe this run is held to, so a later write into a *different* project with no
     /// recipe of its own is not mistaken for that recipe having been deleted (`#2019`).
     pub held_path: Option<PathBuf>,
+    /// `#2657`/`#2658`: the project directory the held recipe is *about*, recorded when the run
+    /// became held rather than derived from the file afterwards.
+    ///
+    /// Deriving it again needs the recipe to still parse — `verify::recipe_project` reads the
+    /// file — so a run that broke or deleted its held recipe made both guards that exist for
+    /// exactly that run answer "not held": the deleted-recipe retry and the `#2479` narrowing.
+    pub held_project: Option<PathBuf>,
 }
 
 /// Whether this run may execute a shell command it did not type.
@@ -249,7 +256,7 @@ pub async fn gate(
     // widened root — it is judging a different project now.
     let root = match budget.held.then_some(budget.held_path.as_deref()).flatten() {
         Some(held)
-            if held_still_held_out(held, &root, workspace)
+            if held_still_held_out_in(held, budget.held_project.as_deref(), &root, workspace)
                 && wrote.iter().any(|path| {
                     normalise(path).starts_with(normalise(&held_root(held, workspace)))
                 }) =>
@@ -364,15 +371,25 @@ pub async fn gate(
                     // The fallback is an *ancestor* of the held recipe (the workspace recipe
                     // standing in for a deleted game recipe), not merely another project that
                     // happens to have one: a fresh recipe in a sibling project is a new promise,
-                    // not a replacement for the held one. `recipe_project` is what resolves a
-                    // store entry to the project it is *about*, not to the store directory
-                    // (`#2478`).
+                    // not a replacement for the held one.
+                    //
+                    // `#2657`: the project the held recipe was about comes off the budget. It used
+                    // to be re-derived from the file with `recipe_project(held)`, which reads the
+                    // recipe — and the file is deleted here, so it returned `None`, `held_root`
+                    // fell back to the project that had just answered, `held_dir == dir` and the
+                    // whole guard was dead. The same recipe can also fall back to a pre-existing
+                    // store entry for its own project, which is the same comparison without the
+                    // `!=`: that is this project's own recipe, deleted, with a stale copy behind it.
                     normalise(held) != normalise(&found.1.path)
                         && !held.exists()
                         && verify::recipe_project(&found.1.path).is_some_and(|dir| {
                             let dir = normalise(&dir);
-                            let held_dir = normalise(&held_root(held, &dir));
-                            held_dir != dir && held_dir.starts_with(&dir)
+                            let held_dir = budget
+                                .held_project
+                                .as_deref()
+                                .map(normalise)
+                                .unwrap_or_else(|| normalise(&held_root(held, &dir)));
+                            held_dir.starts_with(&dir)
                         })
                 })
             {
@@ -410,7 +427,8 @@ pub async fn gate(
     // writing the exam. The two arms above ask the same question of the same helper.
     let held_here = budget.held
         && budget.held_path.as_ref().is_none_or(|held| {
-            holds_recipe_at(held, &root, workspace) || held_still_held_out(held, &root, workspace)
+            holds_recipe_at(held, &root, workspace)
+                || held_still_held_out_in(held, budget.held_project.as_deref(), &root, workspace)
         });
     // `#2216`: the promise is the *bytes of the held recipe*, and "put it back the way it was" is
     // advice about that file only. A new recipe at another path holding the same bytes was still
@@ -461,6 +479,10 @@ pub async fn gate(
             // that never happened (and, in `block`, a retry spent on a promise nobody made).
             budget.held = true;
             budget.held_path = Some(loaded.path.clone());
+            // `#2657`/`#2658`: the project this recipe is about, recorded while the file is still
+            // readable — a run that breaks or deletes it must still be held to it.
+            budget.held_project =
+                Some(verify::recipe_project(&loaded.path).unwrap_or_else(|| at.clone()));
             budget.promise = loaded_digest;
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
@@ -662,25 +684,38 @@ fn holds_recipe_at(held: &Path, root: &Path, workspace: &Path) -> bool {
 ///
 /// A recipe the run deleted does not qualify: the local form needs the file to still be there, and
 /// its deletion belongs to the deleted-recipe arms, which have their own sentence (`#2478`).
-fn held_still_held_out(held: &Path, root: &Path, workspace: &Path) -> bool {
+fn held_still_held_out_in(
+    held: &Path,
+    recorded: Option<&Path>,
+    root: &Path,
+    workspace: &Path,
+) -> bool {
     let held = normalise(held);
     let root = normalise(root);
     let workspace = normalise(workspace);
     // The project the held recipe is *about*: for a store entry that is the `workspace` the file
     // names, never the store directory (`#2478`).
-    let Some(project) = verify::recipe_project(&held).map(|p| normalise(&p)) else {
-        return false;
+    let project = match recorded.map(normalise) {
+        Some(project) => project,
+        None => match verify::recipe_project(&held).map(|p| normalise(&p)) {
+            Some(project) => project,
+            None => return false,
+        },
     };
     // Below the widened `root`, inside the workspace, and not the root's own recipe — the walk
     // `nearest` does from `root` never visits it.
     if !project.starts_with(&root) || project == root || !project.starts_with(&workspace) {
         return false;
     }
-    // It must still be the recipe this project resolves to — a run that deleted the file is the
-    // deleted-recipe arms' business, not this one.
-    held.exists()
-        && verify::resolve(&project)
-            .is_ok_and(|found| found.is_some_and(|found| normalise(&found.path) == held))
+    // `#2658`: a broken recipe is still the exam. `#2478`'s deleted-recipe arms own the deleted
+    // case, so the file's existence is not asked about here — `verify::resolve` failing (an
+    // unparseable file) must not hand the judgement back to a passing root recipe.
+    match verify::resolve(&project) {
+        Ok(Some(found)) => normalise(&found.path) == held,
+        // Unreadable or gone: the walk from `root` found a *different* recipe, and this one is
+        // still the promise the run made.
+        Ok(None) | Err(_) => true,
+    }
 }
 
 /// Back to the directory the held recipe is being judged by (`#2479`): the project
@@ -1461,6 +1496,7 @@ mod tests {
             attempts: MAX_ATTEMPTS,
             held_path: Some(held.clone()),
             promise: Some(7),
+            ..Budget::default()
         };
         let decision = gate(
             Gate::Block,

@@ -126,9 +126,12 @@ file.",
     Block {
         name: "google-operational",
         families: &["gemini", "gemma"],
-        body: "One tool call per step: read its result before the next, and keep prose short — state \
-the action, call the tool, report what came back. Do not restate a file you just wrote; cite the \
-path and the lines you changed.",
+        // `#2660`: this used to open "One tool call per step", which directly contradicted
+        // `parallel-tool-calls` in the same system prompt — Gemini and Gemma were told both to
+        // batch independent calls and to make one call per step.
+        body: "Keep prose short — state the action, call the tool, report what came back. Read a \
+result before acting on it. Do not restate a file you just wrote; cite the path and the lines you \
+changed.",
     },
 ];
 

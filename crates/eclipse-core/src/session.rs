@@ -3021,6 +3021,78 @@ impl SessionStore {
         })
     }
 
+    /// `#2637`: read one route's row, apply `f` and write the result, all under the store's own
+    /// lock.
+    ///
+    /// The router used to read the row, wait for the network call and write it back, so two
+    /// concurrent runs sharing `sessions.db` both saw `trips = 1` and both wrote `trips = 2` —
+    /// skipping a ladder rung — or a late failure overwrote a success that had just cleared the
+    /// row. Here the whole transition is one lock and one statement.
+    pub fn update_route_health(
+        &self,
+        route: &str,
+        f: impl FnOnce(&crate::route_health::Health) -> crate::route_health::Health,
+    ) -> Result<crate::route_health::Health> {
+        self.with_db(|db| {
+            let before = match db.conn.query_row(
+                "SELECT fails, trips, open_until_ms, terminal, last_error, last_at_ms
+                 FROM route_health WHERE route = ?1",
+                params![route],
+                |r| {
+                    Ok(crate::route_health::Health {
+                        route: route.to_string(),
+                        fails: r.get::<_, i64>(0)? as u32,
+                        trips: r.get::<_, i64>(1)? as u32,
+                        open_until_ms: r.get::<_, i64>(2)? as u64,
+                        terminal: r.get::<_, i64>(3)? != 0,
+                        last_error: r.get(4)?,
+                        last_at_ms: r.get::<_, i64>(5)? as u64,
+                    })
+                },
+            ) {
+                Ok(h) => h,
+                Err(rusqlite::Error::QueryReturnedNoRows) => crate::route_health::Health {
+                    route: route.to_string(),
+                    ..crate::route_health::Health::default()
+                },
+                Err(e) => return Err(Error::Session(format!("reading route health: {e}"))),
+            };
+            let next = f(&before);
+            let cleared = next.fails == 0
+                && next.trips == 0
+                && next.open_until_ms == 0
+                && !next.terminal
+                && next.last_error.is_none()
+                && next.last_at_ms == 0;
+            if cleared {
+                db.conn.execute(
+                    "DELETE FROM route_health WHERE route = ?1",
+                    params![&next.route],
+                )?;
+            } else {
+                db.conn.execute(
+                    "INSERT INTO route_health (route, fails, trips, open_until_ms, terminal,
+                        last_error, last_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(route) DO UPDATE SET
+                       fails = excluded.fails, trips = excluded.trips,
+                       open_until_ms = excluded.open_until_ms, terminal = excluded.terminal,
+                       last_error = excluded.last_error, last_at_ms = excluded.last_at_ms",
+                    params![
+                        &next.route,
+                        next.fails as i64,
+                        next.trips as i64,
+                        next.open_until_ms as i64,
+                        i64::from(next.terminal),
+                        &next.last_error,
+                        next.last_at_ms as i64,
+                    ],
+                )?;
+            }
+            Ok(next)
+        })
+    }
+
     /// Forget one route's health — the operator reset (`eclipse route health --reset <name>`).
     /// Returns `true` when a row was there to remove.
     pub fn reset_route_health(&self, route: &str) -> Result<bool> {

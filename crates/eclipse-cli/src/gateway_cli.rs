@@ -234,6 +234,47 @@ pub fn installed_unit() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
+/// Which of the unit's pinned variables this process should take, as `(key, value)` pairs.
+///
+/// Split out of [`apply_unit_environment`] so the rule can be asserted without a test mutating the
+/// environment of the whole test binary: the unit's value is adopted only when this process was
+/// not already told a different one.
+fn unit_environment_pins(
+    unit_text: &str,
+    current: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let (profile, config) = crate::gateway_view::unit_env(unit_text);
+    let pinned = [
+        ("ECLIPSE_PROFILE", profile),
+        ("ECLIPSE_CONFIG", config.map(|p| p.display().to_string())),
+    ];
+    let mut out = Vec::new();
+    for (key, value) in pinned {
+        let Some(value) = value else { continue };
+        if current(key).is_some() {
+            continue;
+        }
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
+/// `#2654`: apply the environment the installed unit pins to this process.
+///
+/// `eclipse gateway install --profile work` writes `Environment="ECLIPSE_PROFILE=work"` into the
+/// unit; a `restart` run from a shell that did not repeat the flag then loaded the *default*
+/// config and reported the default store's session count and shape. A user unit inherits nothing
+/// from the shell that wrote it, so the unit file is the only record of what is served. A caller
+/// who did set the variable themselves keeps it — the unit is the fallback, not an override.
+fn apply_unit_environment(service_path: &Path) {
+    let Ok(text) = std::fs::read_to_string(service_path) else {
+        return;
+    };
+    for (key, value) in unit_environment_pins(&text, eclipse_core::config::process_env) {
+        std::env::set_var(key, value);
+    }
+}
+
 /// `eclipse gateway restart`: restart the unit, and touch nothing about whether it is enabled.
 ///
 /// Not stop-then-start. `stop` is `disable --now`, so composing restart out of those two verbs
@@ -252,6 +293,12 @@ pub fn restart(style: &Style) -> Result<()> {
     // `#2409`: the restart line reports the real config shape on disk (not this binary's
     // constant) and the number of sessions that survive. The stale-lock sweep happens on the
     // gateway's own startup after this restart.
+    //
+    // `#2654`: the unit may have been installed with `--profile` or `--config`, which became
+    // `Environment=ECLIPSE_PROFILE=…` / `ECLIPSE_CONFIG=…` lines. A restart that loads the default
+    // config counts the wrong store and reports the wrong shape; read the unit's own environment
+    // first (and pass it to this process, so `Config::load` sees the same profile the gateway does).
+    apply_unit_environment(&service_path);
     let cfg = eclipse_core::config::Config::load(None).ok();
     let (sessions_dir, sessions) = match &cfg {
         Some(cfg) => match cfg.sessions_dir(&eclipse_core::config::process_env) {

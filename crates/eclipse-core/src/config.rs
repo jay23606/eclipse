@@ -5466,17 +5466,21 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     let inside = multiline_lines(&lines);
     let mut in_section = false;
-    for (i, line) in lines.iter().enumerate() {
+    let mut i = 0;
+    while i < lines.len() {
         if inside[i] {
             // Inside a `"""`/`'''` block: its lines are the value, never a `[header]` or a key.
+            i += 1;
             continue;
         }
-        let trimmed = line.trim();
+        let trimmed = lines[i].trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
+            i += 1;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
+            i += 1;
             continue;
         }
         if let Some((k, v)) = key_value(trimmed) {
@@ -5484,6 +5488,9 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
                 return Some(v);
             }
         }
+        // `#2627`: a value that runs past its own line has continuation lines this walk must not
+        // read as keys or headers.
+        i = value_end(&lines, i).max(i + 1);
     }
     None
 }
@@ -5739,10 +5746,15 @@ fn array_spans(
         // fields), which left the entry nameless and unreachable by every name-based verb. A
         // `[Chorus]` line inside a `"""`/`'''` block is the string's, not a header, so it does not
         // cut the fragment either (`#2260`).
-        let body = (span.start + 1..span.end)
-            .map(|i| (inside[i], lines[i].trim()))
-            .take_while(|(in_string, line)| *in_string || !is_table_header(line))
-            .map(|(_, line)| line)
+        // `#2628`: the fragment used to stop at the first line starting with `[`, so a multiline
+        // array whose continuation line begins `["a"],` cut the entry's own body in half and the
+        // parse failed: `name` became `None` and every name-based verb reported the entry missing.
+        // `next_table_line` is the bound that knows a nested `[` from a real header.
+        let stop = next_table_line(lines, &inside, span.start + 1)
+            .unwrap_or(span.end)
+            .min(span.end);
+        let body = (span.start + 1..stop)
+            .map(|i| lines[i].trim())
             .collect::<Vec<_>>()
             .join("\n");
         span.name = parse_name(&body);
@@ -6216,7 +6228,36 @@ fn bracket_depth(line: &str) -> i32 {
     let mut depth = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for c in line.chars() {
+    // `#2626`: `"""` and `'''` open a *block* string, and an unescaped `"` inside one is content,
+    // not a closer — the old walk read `"""say " [user"""` as three single quotes, closed on the
+    // second one and counted the `[` as value syntax, so `value_end` ran to EOF.
+    let mut triple: Option<char> = None;
+    let bytes = line.as_bytes();
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if let Some(q) = triple {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' && q == '"' {
+                escaped = true;
+                continue;
+            }
+            if c == q
+                && bytes[at..].starts_with(if q == '"' {
+                    &b"\"\"\""[..]
+                } else {
+                    &b"'''"[..]
+                })
+            {
+                // Consume the other two quotes of the closing delimiter.
+                chars.next();
+                chars.next();
+                triple = None;
+            }
+            continue;
+        }
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -6227,8 +6268,21 @@ fn bracket_depth(line: &str) -> i32 {
             }
             continue;
         }
+        if c == '"' || c == '\'' {
+            if bytes[at..].starts_with(if c == '"' {
+                &b"\"\"\""[..]
+            } else {
+                &b"'''"[..]
+            }) {
+                chars.next();
+                chars.next();
+                triple = Some(c);
+                continue;
+            }
+            quote = Some(c);
+            continue;
+        }
         match c {
-            '"' | '\'' => quote = Some(c),
             '[' | '{' => depth += 1,
             ']' | '}' => depth -= 1,
             '#' => break, // a trailing comment is prose, not value
@@ -6629,6 +6683,14 @@ fn render_route_entry(route: &RouteConfig) -> String {
     if c.retry_after_send != defaults.retry_after_send {
         out.push_str(&format!("retry_after_send = {}\n", c.retry_after_send));
     }
+    // `#2625`: `#2608`'s two breaker knobs were never rendered, so `route_add` / `route_update`
+    // failed their own read-back check whenever either differed from the default.
+    if c.soft_trip_after != defaults.soft_trip_after {
+        out.push_str(&format!("soft_trip_after = {}\n", c.soft_trip_after));
+    }
+    if c.cooldown_secs != defaults.cooldown_secs {
+        out.push_str(&format!("cooldown_secs = {}\n", c.cooldown_secs));
+    }
     if c.retry_base_delay_ms != defaults.retry_base_delay_ms {
         out.push_str(&format!(
             "retry_base_delay_ms = {}\n",
@@ -6939,10 +7001,12 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
     let mut commented_at: Option<usize> = None;
-    for i in 0..lines.len() {
+    let mut i = 0;
+    while i < lines.len() {
         if inside[i] {
             // Inside a `"""`/`'''` block: its lines are the value, so a `[header]` or a `key =`
             // there neither ends the section nor is one to replace (`#2181`).
+            i += 1;
             continue;
         }
         let trimmed = lines[i].trim();
@@ -6951,21 +7015,31 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
             if in_section && header_at.is_none() {
                 header_at = Some(i);
             }
+            i += 1;
             continue;
         }
         if !in_section {
+            i += 1;
             continue;
         }
         if key_value(trimmed).is_some_and(|(k, _)| k == key) {
             let end = value_end(&lines, i);
             lines.splice(i..end, [quoted]);
             return join_lines(lines);
+        } else if key_value(trimmed).is_some() {
+            // `#2627`: a value that runs past this line — a multiline array, a `"""` block — has
+            // continuation lines that `header_state` and `key_value` read as keys and headers: a
+            // `# key = …` comment *inside* the array looked like a commented default and a nested
+            // `[...]` element ended the section. Step over the whole value.
+            i = value_end(&lines, i).max(i + 1);
+            continue;
         } else if let Some(rest) = trimmed.strip_prefix('#') {
             // `# key = "default"` is how the starter documents an optional key.
             if key_value(rest.trim()).is_some_and(|(k, _)| k == key) && commented_at.is_none() {
                 commented_at = Some(i);
             }
         }
+        i += 1;
     }
     match (header_at, commented_at) {
         (_, Some(i)) => lines[i] = quoted,
@@ -7072,6 +7146,12 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
                 *line = commented;
             }
             return join_lines(lines);
+        }
+        if key_value(trimmed).is_some() {
+            // `#2627`: step over this value's continuation lines — a nested `[...]` element read as
+            // a header would drop `in_section`, and the keys below it would be missed.
+            i = value_end(&lines, i).max(i + 1);
+            continue;
         }
         i += 1;
     }

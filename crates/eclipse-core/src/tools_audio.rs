@@ -136,9 +136,27 @@ impl Tool for TranscribeTool {
                 self.max_bytes
             )));
         }
-        let bytes = tokio::fs::read(&resolved)
-            .await
-            .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?;
+        let bytes = {
+            // `#2659`: the file can grow between the metadata check and the read; bound the read
+            // itself instead of trusting `meta.len()`, as `ViewImage` already does.
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            tokio::fs::File::open(&resolved)
+                .await
+                .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?
+                .take(self.max_bytes as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?;
+            if bytes.len() > self.max_bytes {
+                return Err(ToolError::Failed(format!(
+                    "`{requested}` is {} bytes, over the {}-byte upload limit — refused before upload",
+                    bytes.len(),
+                    self.max_bytes
+                )));
+            }
+            bytes
+        };
         let filename = resolved
             .file_name()
             .and_then(|n| n.to_str())

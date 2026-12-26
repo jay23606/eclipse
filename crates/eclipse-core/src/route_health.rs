@@ -242,7 +242,10 @@ pub fn after_failure(
             let rung = cooldown_secs(bench, next.trips, cooldown_override);
             // A transient blip clears in about a minute whatever the ladder says: the ladder is
             // for the route that keeps failing, and a first trip is not that.
-            if next.trips == 1 {
+            //
+            // `#2636`: unless the operator stated a cooldown — `cooldown_override` "replaces the
+            // ladder when it is a positive number", and capping it at 60 s quietly overrode them.
+            if next.trips == 1 && cooldown_override == 0 {
                 rung.min(TRANSIENT_TTL_SECS)
             } else {
                 rung
@@ -292,10 +295,10 @@ pub fn retry_after_secs(failure: &ProviderFailure) -> Option<u64> {
 /// `after_text` is `true` when the stream had already reached the caller — that never trips,
 /// because replaying text the reader has seen is worse than failing.
 pub fn verdict_for(failure: &ProviderFailure, after_text: bool) -> Verdict {
-    debug_assert!(
-        !after_text || matches!(verdict_raw(failure), Verdict::Broken(_)),
-        "`after_text` only matters for a broken route"
-    );
+    // `#2633`: the `debug_assert!` that stood here demanded `Broken(_)` whenever `after_text` was
+    // true, but a `ProviderFailure::Response` or an `InvalidRequest` after a delta maps to
+    // `Neutral`/`PolicyRefusal` — so debug and test builds panicked instead of answering. The
+    // `match` below already handles every non-`Broken` variant.
     let raw = verdict_raw(failure);
     match raw {
         Verdict::Broken(_) if after_text => Verdict::Neutral,

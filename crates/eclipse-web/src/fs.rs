@@ -180,6 +180,15 @@ fn resolve_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
+/// `#2645`: the repository's own metadata is not one person's file — `.git/config` and
+/// `.git/hooks/*` are the metadata too, not only the directory. `remove_path` refused any path
+/// with a `.git` component (`#1964`); `put_file` had no such check, so a dashboard upload could
+/// overwrite `.git/config` or drop a hook. One predicate, both routes, each with its own sentence.
+fn inside_git_metadata(root: &Path, target: &Path) -> bool {
+    let inside = target.strip_prefix(root).unwrap_or(target);
+    inside.components().any(|c| c.as_os_str() == ".git")
+}
+
 /// Resolve against the one root a write may use, and refuse anything that leaves it.
 ///
 /// `Scope::root`'s doc says "the one root a write would use"; this is where that sentence is kept.
@@ -922,6 +931,13 @@ fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Valu
     // Nothing this route writes is worth a second name, so a link at the target is refused rather
     // than resolved, and the reader's two refusals are applied to whatever it does resolve to in
     // case a later change lets one through.
+    // `#2645`: `.git/config` and `.git/hooks/*` are metadata too — an upload could overwrite the
+    // repository's own config or drop a hook into it.
+    if inside_git_metadata(&scope.root, &target) {
+        return Err(format!(
+            "{name} is inside `.git`, the repository's own metadata: this pane will not write there"
+        ));
+    }
     if std::fs::symlink_metadata(&target)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false)
@@ -1047,8 +1063,8 @@ fn remove_path(
     // the tree, and nothing this pane offers is worth that (`#1350`). `#1964`: every component, not
     // the last one — `.git/HEAD` and `.git/config` are the metadata too, and moving one corrupts
     // the repository just as thoroughly as moving the directory.
-    let inside = target.strip_prefix(&scope.root).unwrap_or(target.as_path());
-    if inside.components().any(|c| c.as_os_str() == ".git") {
+    // `#2645`: one predicate, both routes — this is `remove_path`'s own sentence for it.
+    if inside_git_metadata(&scope.root, &target) {
         return Err(
             "`.git` is the repository's own metadata, and the pane will not move it".to_string(),
         );

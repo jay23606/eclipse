@@ -7242,8 +7242,28 @@ async fn list_routes(State(st): State<Shared>) -> Response {
     let home = cfg.home(&eclipse_core::config::process_env);
     let path = short_path(&write_path, home.as_deref());
     let st_layers = st.clone();
-    let Some((base_facts, overlay_facts)) = blocking(move || read_route_layers(&st_layers)).await
-    else {
+    let st_health = st.clone();
+    let names: Vec<String> = cfg
+        .declared_routes()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    // `#2643`: the health rows are rusqlite behind the store's mutex, so they go to the blocking
+    // pool like every other store read in this file — on a worker they head-of-line-block every
+    // other request, including the unauthenticated `/healthz` a supervisor polls.
+    let Some((base_facts, overlay_facts, healths)) = blocking(move || {
+        let layers = read_route_layers(&st_layers);
+        let healths: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| route_health_json(&st_health.store, name))
+            .collect();
+        (layers, healths)
+    })
+    .await
+    .map(|(layers, healths)| {
+        let (base_facts, overlay_facts) = layers;
+        (base_facts, overlay_facts, healths)
+    }) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the blocking pool did not take the read; try again",
@@ -7253,12 +7273,16 @@ async fn list_routes(State(st): State<Shared>) -> Response {
     let routes: Vec<serde_json::Value> = cfg
         .declared_routes()
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             // `#2608`: the breaker's state beside every route, so the page shows which one is
             // benched and for how long instead of leaving a person to guess at a silent skip.
             let mut row = route_row(&cfg, r, &base_facts, overlay_facts.as_ref());
             if let Some(obj) = row.as_object_mut() {
-                obj.insert("health".into(), route_health_json(&st.store, &r.name));
+                obj.insert(
+                    "health".into(),
+                    healths.get(i).cloned().unwrap_or(serde_json::Value::Null),
+                );
             }
             row
         })
@@ -7283,9 +7307,19 @@ async fn list_routes(State(st): State<Shared>) -> Response {
 async fn get_route_health(State(st): State<Shared>, Path(name): Path<String>) -> Response {
     // No config read: the health table is the store's, and a route that has no row still answers
     // `health: null` rather than 404 — the page asks about routes it just listed.
+    // `#2643`: read on the blocking pool, like every other store read here.
+    let store = st.store.clone();
+    let route = name.clone();
+    let Some(health) = blocking(move || route_health_json(&store, &route)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
     Json(json!({
         "route": name,
-        "health": route_health_json(&st.store, &name),
+        "health": health,
     }))
     .into_response()
 }
@@ -9041,10 +9075,17 @@ async fn decide_maintenance(
         .into_response();
     };
     let bin = maintenance::binary(&eclipse_core::config::process_env);
-    let turns = eclipse_core::session::held_locks(st.store.dir()).len();
-    let who = maintenance::Who::new(eclipse_core::commands::Front::Web)
-        .facts(env!("CARGO_PKG_VERSION"), turns);
-    let queued = blocking(move || maintenance::queue(&state, &bin, verb, &who)).await;
+    // `#2644`: `held_locks` is a readdir plus a non-blocking `flock` over `<sessions>/*.lock`, so
+    // it belongs on the blocking pool with the rest of the disk work — it ran one line above the
+    // `blocking(move || maintenance::queue(..))` that exists for exactly this reason.
+    let dir = st.store.dir().to_path_buf();
+    let queued = blocking(move || {
+        let turns = eclipse_core::session::held_locks(&dir).len();
+        let who = maintenance::Who::new(eclipse_core::commands::Front::Web)
+            .facts(env!("CARGO_PKG_VERSION"), turns);
+        maintenance::queue(&state, &bin, verb, &who)
+    })
+    .await;
     let text = match queued {
         Some(Ok(unit)) => format!(
             "queued as {unit} — {}",

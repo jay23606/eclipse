@@ -679,8 +679,13 @@ fn status_readout(
     agent: Option<&eclipse_core::runtime::Agent>,
     session: Option<&str>,
 ) -> String {
+    // `#2647`: the doc above says "the ones this chat will run with", and `agent.model()` is the
+    // *lane's* default — a session pinned with `/model` or the picker answers on the pin. Use the
+    // same resolver `model_readout` uses (`session_target`), then the older fallbacks.
     let model = agent
-        .and_then(|a| a.model())
+        .map(|a| a.session_target(session).1)
+        .unwrap_or(None)
+        .or_else(|| agent.and_then(|a| a.model()))
         .or_else(|| st.current_model())
         .unwrap_or_else(|| "(none)".into());
     let window = agent.map(|a| a.context_window()).unwrap_or(0);

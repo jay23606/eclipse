@@ -172,7 +172,9 @@ pub fn cache_share_text(cached: u64, prompt: u64) -> Option<String> {
         return Some("100%".to_string());
     }
     let share = (cached as f64 / prompt as f64 * 100.0).clamp(0.0, 100.0);
-    let whole = format!("{share:.0}%");
+    // `#2631`: `{share:.0}` rounds half to even, while the dashboard's `Math.round` rounds half
+    // up — `197/200` printed `98%` here and `99%` there. Round explicitly so both surfaces agree.
+    let whole = format!("{:.0}%", share.round());
     if whole != "100%" {
         return Some(whole);
     }

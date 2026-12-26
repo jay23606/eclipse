@@ -44,8 +44,12 @@ impl Cancel {
     /// Resolves as soon as [`cancel`](Self::cancel) has been called; immediately if it
     /// already was, and never if it is not.
     pub async fn cancelled(&self) {
-        // Registered before the check: a `cancel` between the two cannot be missed.
+        // `#2630`: `Notified` registers its waiter on the first poll (or `enable()`), not on
+        // construction — so a `cancel` between the check and the await saw no waiter and the
+        // `await` parked forever. Enable it first, then check.
         let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
