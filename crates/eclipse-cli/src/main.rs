@@ -2423,6 +2423,22 @@ fn describe_windows(
     )
 }
 
+/// Which route the judgement pass goes to, named as the config spells it (`#2593`).
+///
+/// `Agent::judge_provider()` answers `[provider] judge`, else `aux`, else the provider the run
+/// starts on. The readout printed `aux` alone, so `judge = "ovms"` with no `aux` was reported as
+/// "the primary route" — a route the pass never uses. Naming the key as well as the route is what
+/// lets a person find the line to change.
+fn judge_route_label(judge: Option<&str>, aux: Option<&str>) -> String {
+    match judge {
+        Some(name) => format!("`[provider] judge` (`{name}`)"),
+        None => match aux {
+            Some(name) => format!("`[provider] aux` (`{name}`) — `judge` is unset"),
+            None => "the primary route (`[provider] judge` and `aux` are unset)".to_string(),
+        },
+    }
+}
+
 /// `https://host:port/v1` → `host:port`: the scheme and path are noise in a one-line readout.
 fn endpoint_short(url: &str) -> String {
     url.split("://")
@@ -5340,15 +5356,35 @@ async fn real_main() -> Result<()> {
                         n => format!("at most {n} tokens"),
                     }
                 );
+                // `#2594`: the handoff's own budget, beside the rail it is paid out of — the
+                // judgement section is a quarter of it (`compile`, compact.rs), and the runtime
+                // caps it at a quarter of the rail so a handoff cannot compete with the protected
+                // tail for the same window.
+                let handoff = match budget {
+                    0 => cfg.context.handoff_chars,
+                    b => cfg.context.handoff_chars.min(b).max(200),
+                };
+                println!(
+                    "# handoff: {handoff} chars at most, of which the judgement section may spend \
+                     {} — `[context] handoff_chars = {}`",
+                    handoff / 4,
+                    cfg.context.handoff_chars
+                );
+                // `#2593`: the pass goes where `[provider] judge` names, else `aux`, else the
+                // route the run starts on — this line named `aux` and told a config with
+                // `judge = "ovms"` and no `aux` that the call went to the primary route.
                 println!(
                     "# judgement: {}",
                     match cfg.context.judge {
                         false => "off: the compiled handoff is the whole note, no provider request"
                             .to_string(),
                         true => format!(
-                            "on: one bounded call per dropped range to `{}`, {}s timeout, \
+                            "on: one bounded call per dropped range to {}, {}s timeout, \
                              accepted only if every name in it appears in the digest",
-                            cfg.provider.aux.as_deref().unwrap_or("the primary route"),
+                            judge_route_label(
+                                cfg.provider.judge.as_deref(),
+                                cfg.provider.aux.as_deref(),
+                            ),
                             cfg.context.judge_timeout_secs
                         ),
                     }
@@ -6643,6 +6679,41 @@ mod tests {
         assert!(
             off.contains("everything fits"),
             "no rail, no overage: {off}"
+        );
+    }
+
+    /// `#2593`: the readout named `[provider] aux` while the pass goes to `[provider] judge`, so a
+    /// config with `judge = "ovms"` and no `aux` was told its judgement call went to the primary
+    /// route. The label follows `Agent::judge_provider()`: judge, else aux, else the route the run
+    /// starts on.
+    #[test]
+    fn the_judgement_readout_names_the_route_the_pass_uses() {
+        let named = judge_route_label(Some("ovms"), None);
+        assert!(
+            named.contains("[provider] judge") && named.contains("ovms"),
+            "the named judge route is the one reported: {named}"
+        );
+        assert!(
+            !named.contains("primary route"),
+            "the primary route is not where the pass goes: {named}"
+        );
+
+        // `aux` is the fallback, and the line says why it is the answer.
+        let fallback = judge_route_label(None, Some("cheap"));
+        assert!(
+            fallback.contains("[provider] aux") && fallback.contains("cheap"),
+            "{fallback}"
+        );
+
+        // Neither set: the primary route, said plainly.
+        let primary = judge_route_label(None, None);
+        assert!(primary.starts_with("the primary route"), "{primary}");
+
+        // And judge wins over aux, as `judge_provider()` does.
+        let both = judge_route_label(Some("ovms"), Some("cheap"));
+        assert!(
+            both.contains("ovms") && !both.contains("cheap"),
+            "`judge` beats `aux`: {both}"
         );
     }
 

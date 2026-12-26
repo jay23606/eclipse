@@ -2366,12 +2366,20 @@ pub struct ContextPolicyConfig {
     /// shipped default pays it; `judge = false` is how a config keeps compaction deterministic.
     pub judge: bool,
     /// How long that one call may take before the deterministic handoff ships without it.
+    ///
+    /// `#2594`: a thinking judge on a local OpenAI-compatible server answered this digest in ~14 s
+    /// with reasoning off and did not answer inside 45 s with it on. 20 s sat inside that noise and
+    /// dropped the pass on a machine that could answer it, so the default is the working ceiling.
     pub judge_timeout_secs: u64,
     /// The window to assume when the endpoint advertises none (`/props`, `/v1/models`). `0`
     /// means assume nothing: a request is never shortened on a guessed window.
     pub window_tokens: usize,
     /// Hard cap, in characters, on the compiled handoff that stands in for the dropped middle.
     /// A handoff that grows to fill the window would defeat the point of compacting it.
+    ///
+    /// `#2594`: a projection of a 574-message drop is already ~5,750 characters before the
+    /// judgement section (capped at a quarter of this budget) is added, so 6,000 left nothing to
+    /// put the decisions in.
     pub handoff_chars: usize,
 }
 
@@ -2382,9 +2390,9 @@ impl Default for ContextPolicyConfig {
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             protect_last_tokens: None,
             judge: true,
-            judge_timeout_secs: 20,
+            judge_timeout_secs: 45,
             window_tokens: 0,
-            handoff_chars: 6_000,
+            handoff_chars: 12_000,
         }
     }
 }
@@ -9350,6 +9358,25 @@ timeout_secs = 900
         assert!(c.provider.base_url.is_empty());
     }
 
+    /// `#2594`: the values a person has to be able to see and change are the ones the file states.
+    /// The block was already generated from the schema, so this pins the two numbers the issue is
+    /// about — a default that drifted from the file would make `config init` a lie.
+    #[test]
+    fn the_starter_context_block_carries_the_working_defaults() {
+        let text = starter();
+        let c = Config::from_toml_str(&text).unwrap();
+        assert_eq!(
+            (c.context.judge_timeout_secs, c.context.handoff_chars),
+            (45, 12_000),
+            "the starter's own `[context]` block must carry the defaults:\n{text}"
+        );
+        assert!(
+            text.contains("\njudge_timeout_secs = 45\n")
+                && text.contains("\nhandoff_chars = 12000\n"),
+            "both keys are stated, not commented out:\n{text}"
+        );
+    }
+
     #[test]
     fn partial_file_fills_defaults() {
         let c = Config::from_toml_str(
@@ -11613,7 +11640,16 @@ model = \"cm\"
             c.judge,
             "the model half is the judgement pass, and it ships on: compile plus one bounded call"
         );
-        assert_eq!(c.judge_timeout_secs, 20, "and it cannot hang the turn");
+        assert_eq!(
+            c.judge_timeout_secs, 45,
+            "`#2594`: a local thinking judge answered in ~14 s off and not inside 45 s on; 20 s \
+             dropped the pass inside the noise"
+        );
+        assert_eq!(
+            c.handoff_chars, 12_000,
+            "`#2594`: a 574-message drop projects to ~5,750 characters before the judgement \
+             section, which is capped at a quarter of this"
+        );
         assert_eq!(c.compact_at, 0.70);
         assert_eq!(
             c.protect_last_n, 6,
