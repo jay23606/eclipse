@@ -2231,6 +2231,12 @@ knows who it is talking to. Every drop and clip is named in `eclipse context sho
 and bytes, the skills index as the last layer, the notes (including what the index left out), and
 the exact prompt they produce. It is a read-only command — nothing is sent anywhere.
 
+With a session name (`context show -s <id>`) it also says what the next request for that session
+would keep, and **what fills the window**: one line each for the tool specs (the schemas the model
+is offered), the history, and the system prompt (context files, skills index, prompt blocks), with
+the share each holds. That breakdown is the point — the three have completely different fixes, and
+"the window is full" does not say which one to make:
+
 **Memory.** The agent has a `memory` tool (`add`, `patch`, `remove`, `list`) that writes
 `MEMORY.md`. It refuses past `[user] memory_budget_chars` (default 3000) and hands back the
 current entries instead of overwriting anything, so the next attempt can prune rather than

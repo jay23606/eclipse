@@ -2329,6 +2329,106 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     s
 }
 
+/// What `context show -s` prints: the one-line summary, and the parts that make up its number.
+///
+/// `#2610`: the summary said *how full* the window is and nothing about *what fills it*, and the
+/// three answers have completely different fixes — tool deferral for schemas, compaction for
+/// history, context files for the prompt. The parts are the only place the total comes from, so
+/// the breakdown cannot disagree with the summary.
+struct SessionReadout {
+    line: String,
+    parts: Vec<WindowPart>,
+}
+
+/// One part of what a request puts in the window.
+struct WindowPart {
+    /// What the person would go and change.
+    label: &'static str,
+    tokens: usize,
+    /// Where the tokens come from — "tool specs" alone is meaningless the first time.
+    origin: &'static str,
+}
+
+impl SessionReadout {
+    /// The total the rail is compared with, summed from the parts so a fourth part cannot be
+    /// added to one side alone.
+    fn estimate(&self) -> usize {
+        self.parts.iter().map(|p| p.tokens).sum()
+    }
+
+    /// One line per part, with the share each holds of the total.
+    fn breakdown(&self) -> Vec<String> {
+        let total = self.estimate();
+        self.parts
+            .iter()
+            .map(|p| {
+                let share = if total == 0 {
+                    0.0
+                } else {
+                    p.tokens as f64 * 100.0 / total as f64
+                };
+                format!(
+                    "{:<13} {:>8}  ({:>5.1}%)  — {}",
+                    p.label,
+                    thousands(p.tokens),
+                    share,
+                    p.origin
+                )
+            })
+            .collect()
+    }
+}
+
+/// `41900` → `41,900`. The readout is read by a person judging a share, and a five-digit number
+/// without separators is one they have to count digits on.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A session's readout from its four numbers (`#2610`): the three parts, and the summary line
+/// taken from their sum.
+#[allow(clippy::too_many_arguments)]
+fn session_readout(
+    messages: usize,
+    history_tokens: usize,
+    tool_spec_tokens: usize,
+    system_tokens: usize,
+    budget: usize,
+    tail_budget: usize,
+    w: &eclipse_core::context::Windows,
+) -> SessionReadout {
+    let parts = vec![
+        WindowPart {
+            label: "tool specs",
+            tokens: tool_spec_tokens,
+            origin: "the schemas the model is offered",
+        },
+        WindowPart {
+            label: "history",
+            tokens: history_tokens,
+            origin: "the conversation so far",
+        },
+        WindowPart {
+            label: "system prompt",
+            tokens: system_tokens,
+            origin: "context files, skills index, prompt blocks",
+        },
+    ];
+    let estimate: usize = parts.iter().map(|p| p.tokens).sum();
+    SessionReadout {
+        line: describe_windows(messages, estimate, budget, tail_budget, w),
+        parts,
+    }
+}
+
 /// What the next request for `id` would keep, using the same planner the loop uses. The tool
 /// definitions are charged to the budget exactly as the loop charges them, so the numbers here
 /// match what the run does rather than approximating it.
@@ -2338,7 +2438,7 @@ fn windows_for(
     fragments: &[String],
     id: &str,
     budget: usize,
-) -> Result<String> {
+) -> Result<SessionReadout> {
     let store = eclipse_core::session::SessionStore::new(cfg.sessions_dir(&process_env)?);
     if !store.exists(id) {
         anyhow::bail!("no such session");
@@ -2366,9 +2466,11 @@ fn windows_for(
         .iter()
         .map(eclipse_core::context::estimate_message_tokens)
         .sum();
-    Ok(describe_windows(
+    Ok(session_readout(
         history.len(),
-        total + fixed + eclipse_core::context::estimate_message_tokens(&system),
+        total,
+        fixed,
+        eclipse_core::context::estimate_message_tokens(&system),
         budget,
         tail_budget,
         &w,
@@ -5392,7 +5494,14 @@ async fn real_main() -> Result<()> {
                 // With a session named (`-s <id>`), what the next request would keep.
                 if let Some(id) = cli.session.as_deref() {
                     match windows_for(&cfg, &ctx, &loaded.prompts(), id, budget) {
-                        Ok(line) => println!("# session {id}: {line}"),
+                        Ok(readout) => {
+                            println!("# session {id}: {}", readout.line);
+                            // `#2610`: how full is not the question that costs turns — which
+                            // part is full is, because each has a different fix.
+                            for part in readout.breakdown() {
+                                println!("#   {part}");
+                            }
+                        }
                         Err(why) => println!("# session {id}: {why}"),
                     }
                 }
@@ -6715,6 +6824,90 @@ mod tests {
             both.contains("ovms") && !both.contains("cheap"),
             "`judge` beats `aux`: {both}"
         );
+    }
+
+    /// `#2610`: `context show -s` said how full the window is and nothing about what fills it, so
+    /// a person with a full window guessed "compact" — which does nothing for a window held by
+    /// tool schemas. The breakdown names the three parts with a share each, and the summary's
+    /// number is the sum of exactly those parts: a fourth component added to one side alone is
+    /// what this test refuses.
+    #[test]
+    fn the_session_readout_names_the_parts_that_make_up_its_number() {
+        let nothing = eclipse_core::context::Windows::default();
+        // All three non-zero, which is the fixture the assertion needs: with a part at zero the
+        // sum could be right while a part was dropped from the list.
+        let history = 71_200;
+        let specs = 41_900;
+        let system = 5_300;
+        let readout = session_readout(412, history, specs, system, 229_376, 81_920, &nothing);
+
+        // The summary's number is the parts, added: no second arithmetic, no second opinion.
+        let sum = history + specs + system;
+        assert_eq!(readout.estimate(), sum);
+        assert!(
+            readout.line.contains(&format!("~{sum} estimated tokens")),
+            "the summary names the parts' own sum: {}",
+            readout.line
+        );
+
+        let lines = readout.breakdown();
+        assert_eq!(lines.len(), 3, "one line per part: {lines:?}");
+        assert!(
+            lines[0].contains("tool specs")
+                && lines[0].contains("41,900")
+                && lines[0].contains("the schemas the model is offered"),
+            "the schema line is labelled with what to go change: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("history") && lines[1].contains("71,200"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("system prompt")
+                && lines[2].contains("5,300")
+                && lines[2].contains("context files"),
+            "{}",
+            lines[2]
+        );
+        // A share per line, and the shares add back up to the whole.
+        let shares: Vec<f64> = lines
+            .iter()
+            .map(|l| {
+                let at = l.find('(').expect("a share in parentheses");
+                l[at + 1..l[at..].find('%').unwrap() + at]
+                    .trim()
+                    .parse::<f64>()
+                    .expect("a number before the %")
+            })
+            .collect();
+        let total: f64 = shares.iter().sum();
+        assert!(
+            (total - 100.0).abs() < 0.2,
+            "the shares add up to the whole: {shares:?} = {total}"
+        );
+
+        // And an empty session still reads out, with no division by zero.
+        let empty = session_readout(0, 0, 0, 0, 229_376, 0, &nothing);
+        assert_eq!(empty.estimate(), 0);
+        assert!(
+            empty.breakdown().iter().all(|l| l.contains("(  0.0%)")),
+            "{:?}",
+            empty.breakdown()
+        );
+    }
+
+    /// `#2610`: a five-digit number is one the reader has to count digits on. The grouping is
+    /// the readout's own, and the boundaries are where it goes wrong.
+    #[test]
+    fn a_readout_number_is_grouped_by_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(41_900), "41,900");
+        assert_eq!(thousands(118_400), "118,400");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 
     /// The readout for a one-prompt session comes from the real planner: a marathon over the rail
