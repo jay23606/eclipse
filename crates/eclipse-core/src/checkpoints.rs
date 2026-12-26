@@ -804,6 +804,12 @@ impl Checkpoints {
             return Before::Unknown;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
+        // `#2663`: `capture_at` refuses a `too_broad` directory outright, so the store is always
+        // empty there — reading that empty listing as "fresh project, no file" turned an overwrite
+        // of an existing `$HOME/notes.txt` into an all-additions diff.
+        if too_broad(&dir) {
+            return Before::Unknown;
+        }
         let Some(entry) = self.list(&dir).into_iter().next() else {
             let ignored = rel.split('/').any(excluded);
             return if self.enabled && !ignored {

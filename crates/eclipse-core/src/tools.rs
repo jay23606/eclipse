@@ -903,9 +903,10 @@ impl ToolRegistry {
             Arc::new(crate::diagnostics::Diagnostics::new(root.clone())),
             cfg.diagnostics,
         );
-        // One process table per registry (`#2378`): `shell` starts background jobs into it and
-        // the `process` tool reads, waits on or kills them. Both share the same handle.
-        let processes = std::sync::Arc::new(crate::tools_process::ProcessTable::new());
+        // `#2622`: one process table for the whole process (`ProcessTable::shared`), not one per
+        // registry: `shell` starts background jobs into it and the `process` tool reads, waits on
+        // or kills them — and a registry rebuilt from config must still see the jobs.
+        let processes = crate::tools_process::ProcessTable::shared();
         let shell_timeout = Duration::from_secs(cfg.shell_timeout_secs);
         r.register(
             Arc::new(Shell {
@@ -3529,6 +3530,9 @@ fn wants_password(out: &str) -> bool {
 
 /// `#2407`: whether the command line has a `sudo` that [`rewrite_sudo`] can safely turn into a
 /// stdin-reading one at a command position (not inside quotes, not downstream of a pipe).
+///
+/// `#2621`: and only a *leading* one — see [`rewrite_sudo`]'s note on why a `sudo` after another
+/// command is neither rewritten nor given a password.
 fn command_uses_sudo(command: &str) -> bool {
     rewrite_sudo(command) != command
 }
@@ -3537,10 +3541,20 @@ fn command_uses_sudo(command: &str) -> bool {
 /// from stdin, and drop `-n`/`--non-interactive` right after it so it will. Quoted text is copied
 /// untouched, a `\n` starts a new command, and a `sudo` downstream of a pipe (whose stdin is the
 /// pipe) is left alone — feeding the password there would replace the piped data.
+///
+/// `#2621`: only a **leading** `sudo` is rewritten. The secret is handed to the whole `sh -c`
+/// process's stdin, so a `sudo` after another command was a leak: `cat && sudo id` ran `cat`
+/// first, and on the retry `cat` read the plaintext password off stdin and printed it into the
+/// tool output and the transcript, while `sudo` still saw EOF. A compound command keeps the `sudo`
+/// the person typed and simply never gets the secret flow — `command_uses_sudo` is false for it,
+/// so nothing is asked for and nothing is written to stdin.
 fn rewrite_sudo(command: &str) -> String {
     let mut out = String::new();
     let mut chars = command.chars().peekable();
     let mut at_start = true;
+    // `#2621`: whether anything has been emitted yet — a `sudo` only becomes `sudo -S` when it is
+    // the first word of the whole string, not merely at a command position after a separator.
+    let mut leading = true;
     let mut after_pipe = false;
     let mut after_sudo_opts = false;
     let mut skip_value = false;
@@ -3558,6 +3572,8 @@ fn rewrite_sudo(command: &str) -> String {
             at_start = true;
             after_pipe = false;
             after_sudo_opts = false;
+            // `#2621`: a newline is a separator; the command after it is not the leading one.
+            leading = false;
             continue;
         }
         if c == '\'' || c == '"' {
@@ -3577,11 +3593,14 @@ fn rewrite_sudo(command: &str) -> String {
                 at_start = true;
                 after_pipe = false;
                 after_sudo_opts = false;
+                // `#2621`: content before this means a `sudo` after it is not leading.
+                leading = false;
             } else {
                 out.push(c);
                 at_start = true;
                 after_pipe = true;
                 after_sudo_opts = false;
+                leading = false;
             }
             continue;
         }
@@ -3590,6 +3609,8 @@ fn rewrite_sudo(command: &str) -> String {
             at_start = true;
             after_pipe = false;
             after_sudo_opts = false;
+            // `#2621`: the same — `cat && sudo id` is a compound command, not a leading `sudo`.
+            leading = false;
             continue;
         }
         let mut word = String::new();
@@ -3644,7 +3665,7 @@ fn rewrite_sudo(command: &str) -> String {
         if after_sudo_opts {
             after_sudo_opts = false;
         }
-        if at_start && word == "sudo" && !after_pipe {
+        if at_start && word == "sudo" && !after_pipe && leading {
             out.push_str("sudo -S -p ''");
             at_start = false;
             after_sudo_opts = true;
@@ -3652,14 +3673,20 @@ fn rewrite_sudo(command: &str) -> String {
         }
         if at_start && matches!(word.as_str(), "then" | "do" | "else" | "if" | "while" | "!") {
             out.push_str(&word);
+            // `#2621`: a shell keyword before it means the `sudo` is not leading.
+            leading = false;
             continue;
         }
         if at_start && word.contains('=') && !word.starts_with('-') {
             // An environment assignment before the command keeps the command position.
             out.push_str(&word);
+            // `#2621`: `FOO=1 sudo id` is a leading `sudo` for the purpose of stdin — the
+            // assignment emits nothing on stdin — so `leading` is deliberately left alone here.
             continue;
         }
         at_start = false;
+        // `#2621`: any other word has been emitted, so nothing after it is leading.
+        leading = false;
         out.push_str(&word);
     }
     out
@@ -8086,15 +8113,17 @@ time.sleep(300)
     }
 
     /// `#2407`: only command-position `sudo` is rewritten — a word or a path is left alone.
+    ///
+    /// `#2621`: and only a **leading** `sudo`. The secret is handed to the whole `sh -c` on stdin,
+    /// so a `sudo` after another command leaked it: `cat && sudo id` ran `cat` first, and on the
+    /// retry `cat` read the plaintext password off stdin and printed it into the tool output and
+    /// the transcript while `sudo` still saw EOF. A compound command keeps the `sudo` the person
+    /// typed and simply never gets the secret flow.
     #[test]
-    fn sudo_is_rewritten_only_at_a_command_position() {
+    fn sudo_is_rewritten_only_when_it_leads_the_command() {
         assert_eq!(
             rewrite_sudo("sudo -n systemctl restart x"),
             "sudo -S -p '' systemctl restart x"
-        );
-        assert_eq!(
-            rewrite_sudo("cd /tmp && sudo apt update"),
-            "cd /tmp && sudo -S -p '' apt update"
         );
         assert_eq!(rewrite_sudo("echo sudo is a word"), "echo sudo is a word");
         assert_eq!(rewrite_sudo("cat /etc/sudoers"), "cat /etc/sudoers");
@@ -8109,13 +8138,43 @@ time.sleep(300)
             "piped sudo reads the pipe, not stdin"
         );
         assert_eq!(
-            rewrite_sudo("echo a\nsudo apt update"),
-            "echo a\nsudo -S -p '' apt update",
-            "a newline starts a new command"
-        );
-        assert_eq!(
             rewrite_sudo("sudo -u root -n id"),
             "sudo -S -p '' -u root id"
         );
+        // `#2621`: a `sudo` that does not lead is left exactly as written. Each of these used to
+        // be rewritten, and that is what put the password on a stdin something else was reading.
+        for compound in [
+            "cat && sudo id",
+            "cd /tmp && sudo apt update",
+            "echo a\nsudo apt update",
+            "mkdir -p d; sudo chown me d",
+            "(sudo id)",
+            "if true; then sudo id; fi",
+        ] {
+            assert_eq!(
+                rewrite_sudo(compound),
+                compound,
+                "`{compound}` is not a leading sudo: rewriting it feeds the password to the first \
+                 command on the line"
+            );
+        }
+        // A *leading* sudo with another after it still rewrites the first — that is the one which
+        // reads stdin — and leaves the second to the credential timestamp it just earned.
+        assert_eq!(
+            rewrite_sudo("sudo id && sudo ls"),
+            "sudo -S -p '' id && sudo ls"
+        );
+        assert!(
+            !command_uses_sudo("cat && sudo id"),
+            "so a compound command never reaches the secret flow at all"
+        );
+        assert!(
+            command_uses_sudo("sudo id"),
+            "and a plain leading one still does"
+        );
+        // An environment assignment before it still leads: it reads nothing from stdin.
+        assert_eq!(rewrite_sudo("FOO=1 sudo id"), "FOO=1 sudo -S -p '' id");
+        // Leading whitespace is not content.
+        assert_eq!(rewrite_sudo("  sudo id"), "  sudo -S -p '' id");
     }
 }

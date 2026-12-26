@@ -346,9 +346,14 @@ impl MemoryTool {
                 .as_deref()
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default();
-            let line = format!("{}. {score}{}{kind}{when}\n", i + 1, fact.text);
+            let mut line = format!("{}. {score}{}{kind}{when}\n", i + 1, fact.text);
             if shown > 0 && used + line.len() > room {
                 break;
+            }
+            if shown == 0 && line.len() > room {
+                // `#2623`: the first fact used to be admitted whole, so one large entry rode past
+                // the cap and the notice beside it — `reflect` clips its answer on the same cap.
+                line = clip_bytes(&line, room).to_string();
             }
             used += line.len();
             shown += 1;

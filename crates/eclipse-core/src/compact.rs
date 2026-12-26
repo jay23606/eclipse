@@ -2647,7 +2647,10 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
             }
         })
         .collect();
-    text = render(&working, session_id, limits, &working.lines);
+    // `#2640`: Step 3 collapsed the marker paragraph to its tight form; re-rendering with the
+    // verbose one here would hand back the rows trimming just bought and push the next pass into
+    // eliding `keep` lines.
+    text = render_with(&working, session_id, limits, &working.lines, true);
     if spent(&text) <= budget {
         return text;
     }
@@ -2675,7 +2678,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         final_lines.insert(0, omission_note(already + removed));
     }
     working.lines = final_lines;
-    text = render(&working, session_id, limits, &working.lines);
+    text = render_with(&working, session_id, limits, &working.lines, true);
     if spent(&text) <= budget {
         return text;
     }
@@ -2862,7 +2865,9 @@ pub fn compile_digest(messages: &[Message], limits: &Limits, max_chars: usize) -
                 }
             }
             Role::Assistant => {
-                let raw = strip_think(message.content.as_deref().unwrap_or_default());
+                // `#2639`: the label and `seen` text of an attached picture are part of what the
+                // turn said — the `Role::User` arm above and `Walker::assistant` both read them.
+                let raw = strip_think(&message.text_with_pictures());
                 if raw.is_empty() {
                     continue;
                 }

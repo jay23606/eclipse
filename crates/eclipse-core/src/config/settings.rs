@@ -614,7 +614,7 @@ fn set_route_in_text(
     value: &toml::Value,
 ) -> std::result::Result<String, String> {
     check_route_key(text, name, key)?;
-    let Some((kind, _default, _secret, _about, _choices)) = route_key_shape(key) else {
+    let Some((kind, _default, secret, _about, _choices)) = route_key_shape(key) else {
         return Err(format!("route `{name}` has no key `{key}`"));
     };
     let normalised;
@@ -676,6 +676,12 @@ fn set_route_in_text(
         // An empty value is absence (`empty_is_none`), so `key = ""` proves itself by loading
         // as unset — the same arm `set_in_text` keeps.
         None if is_empty_string(value) => Ok(edited),
+        // `#2629`: a secret is never printed (`Setting::secret`), and a refused write is no
+        // exception — `set_in_text`'s `#2186` arm had no sibling here, so a `${MY_KEY}` value read
+        // back resolved and the credential went into the error message.
+        Some(_) if secret => Err(format!(
+            "the file would read `{path}` back as a different value; nothing was saved"
+        )),
         Some(after) => Err(format!(
             "the file would read `{path}` back as {}, not {}; nothing was saved",
             render(&after),

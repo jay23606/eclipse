@@ -1634,6 +1634,25 @@ fn adopt_route(
     app.reasoning_control = control;
 }
 
+/// The `RouteInfo` of one named route, from every route this agent knows (`#2655`).
+///
+/// `adopt_route` takes a slice and reads `.first()`, so the TUI used to hand it `route_infos()` —
+/// the lane's pick, not the pin just written to `sessions.db` (a pin is in force inside a run and
+/// nowhere else). This is the lookup: the named route, or nothing when the name is empty (a model
+/// pick with no route keeps whatever the lane has).
+fn pinned_route_infos(
+    agent: &eclipse_core::runtime::Agent,
+    name: &str,
+) -> Vec<eclipse_core::router::RouteInfo> {
+    if name.is_empty() {
+        return agent.route_infos();
+    }
+    match agent.route_infos_all().into_iter().find(|r| r.name == name) {
+        Some(route) => vec![route],
+        None => Vec::new(),
+    }
+}
+
 /// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
 /// two cannot disagree about what a switch does or what it says.
 ///
@@ -1655,7 +1674,9 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
             );
             return;
         }
-        adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
+        // `#2655`: the adopt goes in the `Ok(_)` arm below, after the pin landed. Calling it here
+        // wrote the lane's endpoint and control into the status before the pin was even attempted,
+        // so a refused pin still moved the readout — and an accepted one left it on the old lane.
     }
     if name == *model && route.is_none() {
         app.note(NoteKind::Info, format!("model: {name} — already in use"));
@@ -1689,6 +1710,13 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
         Ok(_) => {
             *model = name.clone();
             app.set_model_name(&name);
+            // `#2655`: the pin landed, so the endpoint and the effort readout follow *it* — not
+            // `route_infos()`, which answers for the lane's pick the pin just replaced.
+            adopt_route(
+                app,
+                &pinned_route_infos(&l.agent, route.unwrap_or_default()),
+                l.agent.reasoning_control_for_target(route, Some(&name)),
+            );
             let where_ = match route {
                 Some(route) => format!("provider: {route}, model: {name}"),
                 None => format!("model: {name}"),
@@ -1770,7 +1798,16 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
         }
         // `#2354`: `/reasoning` answers with the off switch and the default of the lane in force,
         // and this is the second way of moving lanes.
-        adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
+        //
+        // `#2655`: `route_infos()` and `reasoning_control()` both resolve the *lane's* pick — the
+        // pin just written to `sessions.db` is not in force outside a run, so the endpoint and the
+        // effort readout described the route the person had just moved off. Ask for the pinned
+        // route's own `RouteInfo` and its control instead.
+        adopt_route(
+            app,
+            &pinned_route_infos(&l.agent, arg),
+            l.agent.reasoning_control_for_target(Some(arg), None),
+        );
         // The model chosen for the old endpoint went with the route: say which one answers now.
         // `#2426`: read it off the route that was pinned, not `model()` — a pin lives in the store
         // and is not in force outside a run, so `model()` here would name the lane default the
@@ -1854,9 +1891,18 @@ fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
         let providers = eclipse_core::router::providers(&infos);
         // `current` follows the pin, not a model name: with two lanes on one endpoint and the same
         // model on both, whichever row came first would wear the word.
-        let current = l
-            .agent
-            .pinned_route()
+        //
+        // `#2656`: and the pin is the session's row in `sessions.db`, which is what `route_line`
+        // reads — `pinned_route()` is the in-memory lane slot, so after `/route <name>` the picker
+        // marked the *lane's* provider as current. The lane slot is the fallback when there is no
+        // session in hand.
+        let current = app
+            .session
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|id| l.agent.session_pin(id))
+            .and_then(|p| p.route)
+            .or_else(|| l.agent.pinned_route())
             .or_else(|| infos.first().map(|r| r.name.clone()));
         if app.open_provider_step(&providers, current.as_deref()) {
             return;
@@ -3614,6 +3660,44 @@ mod tests {
             messages: 2,
             preview: preview.into(),
         }
+    }
+
+    /// `#2655`, `#2656`: the TUI's route readout and its provider picker follow the **session's
+    /// pin**, not the lane.
+    ///
+    /// `route_infos()` and `pinned_route()` answer for the in-memory lane slot; a pin is a row in
+    /// `sessions.db` and is only in force inside a run. So `/route second` left the status line
+    /// and the effort readout describing the route the person had just moved off, `/model`'s
+    /// picker marked the lane's provider as current, and `apply_model` adopted the lane's endpoint
+    /// *before* the pin was attempted — a refused pin still moved the readout.
+    #[test]
+    fn the_route_readout_follows_the_sessions_pin_not_the_lane_slot() {
+        let full = include_str!("mod.rs");
+        // Only the code above the test module: this assertion's own text lives in the file it scans.
+        let src = &full[..full.find("mod tests {").expect("the test module")];
+        // `#2655`: both adopt sites ask for the pinned route's own info.
+        assert!(
+            src.contains("&pinned_route_infos(&l.agent, arg)"),
+            "the /route path adopts the pinned route's own endpoint"
+        );
+        assert!(
+            src.contains("&pinned_route_infos(&l.agent, route.unwrap_or_default())"),
+            "and so does the /model path, in the arm that only runs once the pin landed"
+        );
+        assert!(
+            !src.contains("adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());"),
+            "the lane's own `route_infos()` is never what the readout is moved to"
+        );
+        // `#2656`: the picker reads the session's pin first.
+        assert!(
+            src.contains(".and_then(|id| l.agent.session_pin(id))"),
+            "the provider picker asks the store for the session's pin"
+        );
+        assert!(
+            src.contains(".and_then(|p| p.route)")
+                && src.contains(".or_else(|| l.agent.pinned_route())"),
+            "and keeps the lane slot as the fallback when there is no session in hand"
+        );
     }
 
     /// `#2354`: `/route` and `/model` move the session to another endpoint, and the read-out has to

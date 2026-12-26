@@ -1314,6 +1314,21 @@ fn enqueue_turn(
     true
 }
 
+/// What a finished run hands the worker as the next turn (`#2374`, `#2642`).
+///
+/// A steer still queued when the run returned is work the person asked for, so it becomes the
+/// next turn — unless the run was **stopped**. The worker turns a non-empty answer here into
+/// `next.follow_up(…)`, which is a brand-new model turn: a `/stop` with anything left in the
+/// queue would have run that turn before delivering `/stop`'s own reply, which is the opposite of
+/// what stopping means. The queue is drained either way, so nothing stale survives the stop.
+fn leftover_for_next_turn(was_stopped: bool, steer: &Steer) -> Vec<String> {
+    let queued = steer.drain();
+    if was_stopped {
+        return Vec::new();
+    }
+    queued
+}
+
 /// Run one queued turn: everything the poll loop used to do inside its `spawn`.
 ///
 /// Answers the words a steer left in the queue when the run returned (`#2374`) — they arrived
@@ -1446,7 +1461,12 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
                 // The row leaves with the run before the queue is read: a push that arrives
                 // after this point sees no live turn and is queued as the next turn instead.
                 drop(live);
-                leftover = steer.drain();
+                // `#2642`: a run that was **stopped** does not hand its unconsumed steer on. The
+                // worker turns a leftover steer into `next.follow_up(…)` — a brand-new model turn
+                // — so a `/stop` followed by anything left in the queue ran that turn ahead of
+                // delivering `/stop`'s own reply. Stopping is a fact about the chat's work, not
+                // about one run, so what was queued for the run stops with it.
+                leftover = leftover_for_next_turn(was_stopped, &steer);
                 turn = Some(reactor);
                 stopped = was_stopped;
                 // `#2431`: a turn that spent its iteration budget says what it did and offers a way
@@ -6040,7 +6060,13 @@ async fn bot_turn(
     // to finish.
     drop(opts);
     drop(progress_tx);
-    settle_progress(progress, drew, retain_started.load(Ordering::Relaxed)).await;
+    settle_progress(
+        progress,
+        drew,
+        retain_started.load(Ordering::Relaxed),
+        progress_display == eclipse_core::config::ProgressDisplay::Full,
+    )
+    .await;
     (
         result
             // `#2431`: the ending travels with the words, so the lane can attach a way to carry on
@@ -6071,12 +6097,22 @@ async fn settle_progress(
     mut progress: tokio::task::JoinHandle<Option<i64>>,
     drew: Arc<tokio::sync::Notify>,
     retain_started: bool,
+    draws_every_event: bool,
 ) {
     if retain_started {
         // `#1485`: the block's last line is the write's, and the write can take half a minute — the
         // answer is ready now and must not wait for a bank. An edit does not notify, so the block
         // gains its line where it sits, above the answer, and costs no second ping.
-        let _ = tokio::time::timeout(PROGRESS_SETTLE, drew.notified()).await;
+        //
+        // `#2641`: the wait is only for a block that will actually draw. `drew` is notified when
+        // the block has sent its *first message* (`#1521`), and `Progress::apply` answers `false`
+        // for `AgentEvent::Retain` under `progress_display = "quiet"` (and for every event under
+        // `off`, and for a turn that draws no row at all) — so the notify never came and every
+        // such reply stalled the full `PROGRESS_SETTLE` (10 s) before it was sent. Wait only when
+        // the block really draws every event.
+        if draws_every_event {
+            let _ = tokio::time::timeout(PROGRESS_SETTLE, drew.notified()).await;
+        }
         tokio::spawn(async move {
             tokio::select! {
                 _ = &mut progress => {}
@@ -9407,6 +9443,30 @@ mod tests {
             handle: tokio::runtime::Handle::current(),
             turns: LiveTurns::default(),
         }
+    }
+
+    /// `#2642`: a run that was stopped hands the worker no leftover steer, so `/stop` stops the
+    /// chat's work instead of starting a brand-new model turn from what was queued.
+    #[test]
+    fn a_stopped_run_hands_on_no_leftover_steer() {
+        let steer = Steer::new();
+        steer.push("check the tests first");
+        assert_eq!(
+            leftover_for_next_turn(false, &steer),
+            vec!["check the tests first".to_string()],
+            "a run that ended on its own passes the steer on, as it always did"
+        );
+
+        let steer = Steer::new();
+        steer.push("check the tests first");
+        assert!(
+            leftover_for_next_turn(true, &steer).is_empty(),
+            "a stopped run does not: the worker would follow up with a new model turn"
+        );
+        assert!(
+            steer.drain().is_empty(),
+            "and the queue was drained either way, so nothing stale survives the stop"
+        );
     }
 
     /// `#2374`: the words a steer left in the queue when its run returned become the next turn
@@ -15264,6 +15324,41 @@ allowed_chats = [42]
         }
     }
 
+    /// `#2641`: a block that will never draw the retain line must not make the answer wait for it.
+    ///
+    /// `drew` is notified only when the block sends its *first message* (`#1521`), and under
+    /// `progress_display = "quiet"` `Progress::apply` answers `false` for `AgentEvent::Retain` and
+    /// for a turn that draws no row — so the notify never came and `settle_progress` burned the
+    /// whole `PROGRESS_SETTLE` (10 s) before the reply could be sent.
+    #[tokio::test]
+    async fn a_block_that_draws_nothing_settles_without_waiting_for_progress_settle() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let drew = Arc::new(tokio::sync::Notify::new());
+        let block = tokio::spawn(progress_block(
+            lane.clone(),
+            None,
+            Reactor::new(lane, 1, false),
+            rx,
+            Arc::clone(&drew),
+            Default::default(),
+            eclipse_core::config::ProgressDisplay::Quiet,
+        ));
+        let settle = tokio::spawn({
+            let drew = Arc::clone(&drew);
+            // `quiet` is not a display that draws every event, which is the caller's own answer.
+            async move { settle_progress(block, drew, true, false).await }
+        });
+        // A plain-text turn: the only event is a retain that `quiet` drops.
+        tx.send(AgentEvent::Retain { report: None }).unwrap();
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), settle).await;
+        assert!(
+            waited.is_ok(),
+            "the answer waited the full PROGRESS_SETTLE for a block that never drew anything"
+        );
+    }
+
     /// `#1521`: a turn that hands its memory write to the background detaches the progress block —
     /// but only once the block has put its first message in the chat. Detached sooner, the answer
     /// went out during that `sendMessage` and the 🧠 line arrived under the reply as a second
@@ -15287,7 +15382,7 @@ allowed_chats = [42]
         // The run is over with its write in flight, and the block has drawn nothing yet.
         let settle = tokio::spawn({
             let drew = Arc::clone(&drew);
-            async move { settle_progress(block, drew, true).await }
+            async move { settle_progress(block, drew, true, true).await }
         });
         tx.send(AgentEvent::Retain { report: None }).unwrap();
         settle.await.expect("the tail settles");

@@ -285,6 +285,9 @@ impl BadEntry {
 /// lowercase for the danger classifier — and the point here is that an allowlist entry and the
 /// program it will exec must normalise to the same word, or the refusal is a spelling contest.
 pub fn normalise(name: &str) -> String {
+    // `#2638`: a padded entry (`" python3"`, `"\tbash"`) escaped the load-time refusal, because
+    // the refusal table is matched on this word and no row carries a space.
+    let name = name.trim();
     let base = name.rsplit('/').next().unwrap_or(name);
     let lower = base.to_ascii_lowercase();
     // `python3.11` → `python3`, `mkfs.ext4` → `mkfs`, `python3` → `python`.
