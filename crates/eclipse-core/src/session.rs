@@ -2924,6 +2924,114 @@ impl SessionStore {
         })
     }
 
+    /// One route's health row, or a fresh (usable, no failures) row when there is none (`#2608`).
+    ///
+    /// A route with no row is a route nothing has failed on — which is the same fact as a closed
+    /// row, and reading it as an error would make "never failed" a special case at every caller.
+    pub fn route_health(&self, route: &str) -> Result<crate::route_health::Health> {
+        self.with_db(|db| {
+            let row = db.conn.query_row(
+                "SELECT fails, trips, open_until_ms, terminal, last_error, last_at_ms
+                 FROM route_health WHERE route = ?1",
+                params![route],
+                |r| {
+                    Ok(crate::route_health::Health {
+                        route: route.to_string(),
+                        fails: r.get::<_, i64>(0)? as u32,
+                        trips: r.get::<_, i64>(1)? as u32,
+                        open_until_ms: r.get::<_, i64>(2)? as u64,
+                        terminal: r.get::<_, i64>(3)? != 0,
+                        last_error: r.get(4)?,
+                        last_at_ms: r.get::<_, i64>(5)? as u64,
+                    })
+                },
+            );
+            match row {
+                Ok(h) => Ok(h),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(crate::route_health::Health {
+                    route: route.to_string(),
+                    ..crate::route_health::Health::default()
+                }),
+                Err(e) => Err(Error::Session(format!("reading route health: {e}"))),
+            }
+        })
+    }
+
+    /// Every route with a row, worst first: a terminal route, then a cooling one, then one that
+    /// has merely failed and recovered.
+    pub fn route_healths(&self) -> Result<Vec<crate::route_health::Health>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT route, fails, trips, open_until_ms, terminal, last_error, last_at_ms
+                 FROM route_health ORDER BY terminal DESC, open_until_ms DESC, route",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(crate::route_health::Health {
+                        route: r.get(0)?,
+                        fails: r.get::<_, i64>(1)? as u32,
+                        trips: r.get::<_, i64>(2)? as u32,
+                        open_until_ms: r.get::<_, i64>(3)? as u64,
+                        terminal: r.get::<_, i64>(4)? != 0,
+                        last_error: r.get(5)?,
+                        last_at_ms: r.get::<_, i64>(6)? as u64,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Write one route's health row (`#2608`). A cleared row is deleted rather than left as zeros,
+    /// so "no row" and "healthy" cannot come to mean two different things.
+    pub fn set_route_health(&self, h: &crate::route_health::Health) -> Result<()> {
+        let cleared = h.fails == 0
+            && h.trips == 0
+            && h.open_until_ms == 0
+            && !h.terminal
+            && h.last_error.is_none()
+            && h.last_at_ms == 0;
+        self.with_db(|db| {
+            if cleared {
+                db.conn.execute(
+                    "DELETE FROM route_health WHERE route = ?1",
+                    params![&h.route],
+                )?;
+                return Ok(());
+            }
+            db.conn.execute(
+                "INSERT INTO route_health (route, fails, trips, open_until_ms, terminal,
+                    last_error, last_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(route) DO UPDATE SET
+                   fails = excluded.fails, trips = excluded.trips,
+                   open_until_ms = excluded.open_until_ms, terminal = excluded.terminal,
+                   last_error = excluded.last_error, last_at_ms = excluded.last_at_ms",
+                params![
+                    &h.route,
+                    h.fails as i64,
+                    h.trips as i64,
+                    h.open_until_ms as i64,
+                    i64::from(h.terminal),
+                    &h.last_error,
+                    h.last_at_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget one route's health — the operator reset (`eclipse route health --reset <name>`).
+    /// Returns `true` when a row was there to remove.
+    pub fn reset_route_health(&self, route: &str) -> Result<bool> {
+        self.with_db(|db| {
+            let n = db
+                .conn
+                .execute("DELETE FROM route_health WHERE route = ?1", params![route])?;
+            Ok(n > 0)
+        })
+    }
+
     /// The route and model this session pinned, or `None` when it answered on the configured
     /// default (`#2426`).
     pub fn session_pin(&self, id: &str) -> Result<Option<SessionPin>> {
@@ -4517,6 +4625,24 @@ CREATE TABLE IF NOT EXISTS turn_routes (
   PRIMARY KEY (session_id, turn, at_ms)
 );
 CREATE INDEX IF NOT EXISTS turn_routes_by_session ON turn_routes(session_id, turn);
+
+-- `#2608`: route health that outlives a run.
+--
+-- `turn_routes` above records *which* route served each turn — that answers the past. This
+-- answers the future: a route that failed is benched for a cooling-off window so the next run,
+-- the next cron tick, the next flare does not pay the dead route's connect timeout again.
+-- Keyed by route *name* (`default`, `pc1`, `ollama-cloud`), the same identity `[provider]
+-- fallback` and `[[provider.route]] name` use and the same word `describe_hops` prints. No secret
+-- is ever written here: a route name, a count, a timestamp and an error string.
+CREATE TABLE IF NOT EXISTS route_health (
+  route         TEXT PRIMARY KEY,
+  fails         INTEGER NOT NULL DEFAULT 0,
+  trips         INTEGER NOT NULL DEFAULT 0,
+  open_until_ms INTEGER NOT NULL DEFAULT 0,
+  terminal      INTEGER NOT NULL DEFAULT 0,
+  last_error    TEXT,
+  last_at_ms    INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -8271,6 +8397,134 @@ mod tests {
         assert!(store.session_pin(id).unwrap().is_none());
         // Clearing again is not an error: `/new` and a lane reset both clear a pin that may be gone.
         store.clear_session_pin(id).unwrap();
+    }
+
+    /// `#2608`: the breaker's memory survives a restart. A route benched in one process is still
+    /// benched in the next one — which is the whole point, because the state used to live in a
+    /// `Mutex` on a per-run `Router` and died with the run.
+    #[test]
+    fn a_benched_route_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::route_health::now_ms();
+        let bench = crate::route_health::after_failure(
+            &crate::route_health::Health {
+                route: "pc1".into(),
+                ..crate::route_health::Health::default()
+            },
+            crate::route_health::Bench::Transient,
+            now,
+            "timeout",
+            1,
+            0,
+            None,
+        );
+        {
+            // The first process: it writes the bench and goes away.
+            let store = store(dir.path());
+            store.set_route_health(&bench).unwrap();
+        }
+        // The second one: a fresh store over the same directory, which is what a restart is.
+        let store = store(dir.path());
+        let read = store.route_health("pc1").unwrap();
+        assert!(read.is_open(now), "{read:?}");
+        assert_eq!(read.last_error.as_deref(), Some("timeout"));
+        assert!(read.trips >= 1);
+    }
+
+    /// `#2608`: a route with no row reads as a usable route, not as an error — "never failed" and
+    /// "recovered" are the same fact, and a caller should not have to special-case the first.
+    #[test]
+    fn a_route_with_no_row_is_a_usable_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let h = store.route_health("never-failed").unwrap();
+        assert_eq!(h.route, "never-failed");
+        assert!(!h.is_open(crate::route_health::now_ms()));
+        assert!(store.route_healths().unwrap().is_empty());
+    }
+
+    /// `#2608`: a success clears the row by deleting it, so "no row" cannot come to mean two
+    /// different things. `--reset` removes one too, and says whether there was one to remove.
+    #[test]
+    fn a_cleared_route_leaves_no_row_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = crate::route_health::now_ms();
+        store
+            .set_route_health(&crate::route_health::after_failure(
+                &crate::route_health::Health {
+                    route: "pc1".into(),
+                    ..crate::route_health::Health::default()
+                },
+                crate::route_health::Bench::Billing,
+                now,
+                "HTTP 402",
+                3,
+                0,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(store.route_healths().unwrap().len(), 1);
+
+        // The operator reset: one call, and it reports whether anything was there.
+        assert!(store.reset_route_health("pc1").unwrap());
+        assert!(
+            !store.reset_route_health("pc1").unwrap(),
+            "and once is enough"
+        );
+        assert!(store.route_healths().unwrap().is_empty());
+
+        // A success does the same thing without the verb.
+        store
+            .set_route_health(&crate::route_health::after_failure(
+                &crate::route_health::Health {
+                    route: "pc1".into(),
+                    ..crate::route_health::Health::default()
+                },
+                crate::route_health::Bench::Transient,
+                now,
+                "HTTP 503",
+                1,
+                0,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(store.route_healths().unwrap().len(), 1);
+        store
+            .set_route_health(&crate::route_health::after_success_named("pc1"))
+            .unwrap();
+        assert!(store.route_healths().unwrap().is_empty());
+    }
+
+    /// `#2608`: a terminal row stays open however long passes, and it sorts first — a benched
+    /// credential is the row a person needs to see before a cooling-off window.
+    #[test]
+    fn a_terminal_route_sorts_first_and_never_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = crate::route_health::now_ms();
+        for (route, bench) in [
+            ("transient", crate::route_health::Bench::Transient),
+            ("revoked", crate::route_health::Bench::Revoked),
+        ] {
+            store
+                .set_route_health(&crate::route_health::after_failure(
+                    &crate::route_health::Health {
+                        route: route.into(),
+                        ..crate::route_health::Health::default()
+                    },
+                    bench,
+                    now,
+                    "HTTP 401",
+                    1,
+                    0,
+                    None,
+                ))
+                .unwrap();
+        }
+        let rows = store.route_healths().unwrap();
+        assert_eq!(rows[0].route, "revoked", "the terminal one sorts first");
+        assert!(rows[0].is_open(now + 10 * 365 * 24 * 3600 * 1000));
     }
 
     /// `#2426`: a pin holds a route *name* and a model *name* and never a credential. The row is

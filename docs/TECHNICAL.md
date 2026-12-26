@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.18`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.19`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -65,6 +65,7 @@ never learns exists.
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
 | `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the judgement pass goes through. |
 | `router` | Model routes as a provider: a `ChatProvider` that tries a chain in order, so the loop still holds one `&dyn ChatProvider` per run and the policy for moving between servers stays out of `provider`. |
+| `route_health` | `#2608`: the breaker's memory, which outlives a run. One row per route name — fails, trips, `open_until_ms`, terminal, last error — the cooling-off ladder (60/300/1800 s by trip count) and `soft_trip_after`, the hard-versus-soft trip, the per-reason TTL (a transient blip ≈1 min, billing/revoked an hour, chain exhaustion seconds), `Retry-After` beating the ladder, and the failure taxonomy (`verdict_for`, `after_failure`, `cooling_reason`). A terminal bench is a state apart from a temporary one. |
 | `usage` | What one provider call cost and what the session has cost so far: the two dialects that report it (OpenAI's `usage` with its cached-prefix split, llama.cpp's `timings`), and the arithmetic the status lines print. A server that reports nothing shows `--` rather than an invented number. |
 | `reasoning` | How much a model thinks and where the number goes: one ladder for what a person asks (`none` < `minimal` < `low` < `medium` < `high` < `xhigh` < `max`) and the per-backend translation for what a server accepts (`reasoning_effort`, a chat-template kwarg, a body field, or nothing). |
 | `judge` | `#340`: the third approval mode — the aux route answers allow / deny / escalate, consulted only for a call the registry already marked `ask` and whose tool says it needs approval. A `deny` policy never reaches it. |
@@ -82,6 +83,7 @@ never learns exists.
 | `mcp` | MCP: model tools from a server that speaks JSON-RPC, over a pipe or over Streamable HTTP. Three messages do the work — `initialize`, `tools/list`, `tools/call` — and the rest of the protocol (resources, prompts, sampling, roots) is deliberately absent. |
 | `mcp_oauth` | `#803`: OAuth for `[[mcp]]` HTTP entries — discovery, dynamic registration, the PKCE loopback flow `eclipse mcp auth <name>` runs, the `0600` token file it writes, and the refresh the request path performs on a `401`. |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
+| `tools_allowlist` | `#2609`: programs an allow rule may never name. `[tools] shell_allowlist` is a promise about which programs run, so an entry naming an interpreter (`python3`), a launcher (`env`, `xargs`, `find`, `sudo`), a package manager (`npm`, `cargo`), a hook runner (`git`, `cmake`) or a destructive tool is refused at load — `check_list` in `Config::validate`, `check_config_text` for `doctor` and `config check` over a file that now refuses to open. Names normalise by basename, lowercased, version-suffixed stripped. Arguments are deliberately not inspected: that is a shell parser, and `risk.rs` says why this tree does not write one. |
 | `argtypes` | `#1461`: one schema-guided pass over a tool call's arguments, so `"true"` for a boolean or `"42"` for an integer is read as written rather than through an `as_bool()` that answers `None` and a tool that then runs the opposite of what was asked. |
 | `risk` | Which commands are dangerous enough to stop and ask about, and which are not: the default is inverted from a prompt before every `ls`, so a command runs unless it can destroy something. |
 | `sandbox` | What a `shell` command can reach once it runs — the machine's files, its network, the daemons it leaves behind — as bubblewrap namespaces: read-only `/`, hidden paths, optional network. |
@@ -5157,7 +5159,12 @@ mitigated and not tested.
   `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token
   must equal an allowlist entry exactly and the program is executed **directly** (no
   shell, resolved through `PATH`). Arguments are unrestricted, so an allowlisted program
-  such as `git` or `find` may still do things you did not intend.
+  such as `git` or `find` may still do things you did not intend. `#2609`: an entry that names a
+  program whose flags are a command — an interpreter (`python3`), a launcher (`env`, `xargs`,
+  `find`, `sudo`), a package manager (`npm`, `cargo`), a hook runner or a destructive tool — is
+  **refused at load** by `tools_allowlist::check_list`. Nothing inspects the arguments: this is
+  the cheap half that closes the outright hole, not a shell parser (`risk.rs` reasons out why
+  this tree will not write a second bash).
 - **Timeout** (`shell_timeout_secs`): on Unix the child is started in its **own process
   group**; on timeout the group gets `SIGTERM`, a 2-second grace period, then `SIGKILL`.
   A guard also `SIGKILL`s the group if the run is cancelled/dropped. A child that calls

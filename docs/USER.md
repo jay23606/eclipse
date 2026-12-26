@@ -1627,6 +1627,37 @@ A route retries first, by its own `max_retries` (default 3, with backoff, so abo
 seconds on a dead server) and only then hops. Set `max_retries = 0` on the routes you want to
 give up on quickly, which is what a local server you expect to be down sometimes should have.
 
+**A route that failed is benched, and that outlives the run** (`#2608`). Without it every run,
+every cron tick and every `delegate` started at the front of the chain again and paid the dead
+route's fourteen seconds over. The breaker keeps one row per route name in `sessions.db`:
+
+- **Cooling-off ladder** by trip count: 1 min, 5 min, 30 min, then the last rung repeating. A
+  route that is merely rate-limited recovers inside the first rung; one that keeps failing stops
+  being probed every round. A 429 that carries `Retry-After` uses *that* instead of the ladder.
+- **A transient failure** (408/429/5xx, a transport error, a cut stream) needs
+  `provider.soft_trip_after` in a row — 3 by default. A negative value means transient failures
+  never bench a route at all. `provider.cooldown_secs` replaces the ladder with one window.
+- **A billing failure** (402, or a body saying the account is out of credit) hard-trips on the
+  first failure **and hops** to the next route, with the long window: the account is out of credit
+  until you top it up. (402 used to fail the run.)
+- **A revoked credential** is a terminal bench — dead until you fix it, not "exhausted for an
+  hour", so it is not re-entered into rotation. A plain **wrong key (401/403)** is neither: it is
+  a config error, it fails the run and names the route, and nothing is benched.
+- **A success clears the row** — a route that recovers is fully trusted again.
+- **A content-policy refusal** hops but does not move the score: three refusals of one prompt
+  must not bench a working backend.
+- **A stream that already reached you never trips**, and Ctrl-C leaves the state alone.
+- **A run with every route benched still tries them all**, in chain order, and still fails with
+  the provider's real reason — a cooling-off window is never a hard outage.
+
+A skipped route says so in the hop line: `route: default → pc1 (cooling off (52 s left))`.
+`eclipse route health` prints the table (what is benched, how long is left, the last error) and
+`--reset <name>` clears one, which is what to run once the server is fixed or the account is
+topped up; the dashboard's route list shows the same state beside the route and offers the same
+reset. `eclipse doctor` reports every benched route with its window and a `.fix()` naming the
+reset verb — the breaker is invisible when it works, so that is where you find out it is holding
+something down.
+
 **Streaming.** If a route fails after some of the answer has already been printed, the run
 does **not** continue on the next route: replaying the turn would print the beginning twice,
 in different words. It fails and says so. A reply cut off before any text appeared is
@@ -2230,6 +2261,12 @@ knows who it is talking to. Every drop and clip is named in `eclipse context sho
 `eclipse context show` prints all of it: each layer with its path and its size in characters
 and bytes, the skills index as the last layer, the notes (including what the index left out), and
 the exact prompt they produce. It is a read-only command — nothing is sent anywhere.
+
+With a session name (`context show -s <id>`) it also says what the next request for that session
+would keep, and **what fills the window**: one line each for the tool specs (the schemas the model
+is offered), the history, and the system prompt (context files, skills index, prompt blocks), with
+the share each holds. That breakdown is the point — the three have completely different fixes, and
+"the window is full" does not say which one to make:
 
 **Memory.** The agent has a `memory` tool (`add`, `patch`, `remove`, `list`) that writes
 `MEMORY.md`. It refuses past `[user] memory_budget_chars` (default 3000) and hands back the
@@ -4799,6 +4836,19 @@ shell_allowlist = ["date", "ls", "git", "cat"]
 
 `shell_allowlist` means `shell` runs *only* those programs, executed directly with no
 shell syntax, so anything else is refused rather than asked.
+
+**Arguments are not constrained**, so the list is only as narrow as the programs on it — and a
+program whose own flags run a command is not a restriction at all. `shell_allowlist = ["python3"]`
+is "run arbitrary Python", `["env"]` runs whatever it is given, `["docker"]` runs a container's
+command. Such an entry is **refused when the config loads** (and named by `eclipse doctor` and
+`eclipse config check`), with the reason: an allow rule with unconstrained flags must not name a
+program whose flags are a command. Interpreters and shells (`sh`, `bash`, `python`, `perl`, `node`,
+`awk`, `sed`, …), launchers (`env`, `xargs`, `find`, `sudo`, `timeout`, …), package managers
+(`npm`, `pip`, `cargo`, …), hook runners (`git`, `cmake`) and destructive tools (`rm`, `dd`,
+`systemctl`, …) are all on that list. `git` is refused for the specific reason that it runs
+hooks — it is not on the list because "git is dangerous", which is the danger classifier's job.
+
+`[]` (the default) disables the allowlist entirely.
 
 **The opening pane.** `eclipse` opens on a pane that says what the agent is before it says
 anything else: the name, drawn in block letters when the terminal is at least 47 columns wide and

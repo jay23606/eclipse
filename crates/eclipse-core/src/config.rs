@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 35;
+pub const CONFIG_VERSION: u32 = 36;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -504,6 +504,17 @@ pub struct ProviderConfig {
     /// A connect-stage failure (refused, DNS, TLS) never reached the server and is always repeated.
     pub retry_after_send: bool,
     pub retry_base_delay_ms: u64,
+    /// Consecutive transient failures (`429`/5xx/transport, a cut stream) that bench a route
+    /// (`#2608`). `3` by default; a **negative** value means transient failures never bench a
+    /// route at all, so every run tries every route in chain order.
+    ///
+    /// A billing failure or a revoked credential does not consult this: it hard-trips on the
+    /// first failure, because repeating it would fail the same way.
+    pub soft_trip_after: i32,
+    /// Replaces the cooling-off ladder (`60`, `300`, `1800` s by trip count) when positive.
+    /// `0` — the default — keeps the ladder, which is the right answer for a route whose recovery
+    /// time nobody stated.
+    pub cooldown_secs: u64,
     /// Soft cap on the conversation sent to the model, in estimated tokens (characters
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
     /// by a marker note. 0 = disabled.
@@ -886,6 +897,8 @@ impl Default for ProviderConfig {
             max_retries: 3,
             retry_after_send: false,
             retry_base_delay_ms: 2000,
+            soft_trip_after: crate::route_health::DEFAULT_SOFT_TRIP_AFTER,
+            cooldown_secs: 0,
             context_budget_tokens: 0,
             window_tokens: 0,
             max_tokens: None,
@@ -1271,6 +1284,15 @@ impl ToolsConfig {
                  {SHELL_PIDS_MAX} ({DEFAULT_SHELL_PIDS_MAX} is the default)",
                 self.shell_pids_max
             )));
+        }
+        // `#2609`: an allowlist that names an interpreter is not a restriction, it is "run
+        // arbitrary code" written down. Refused at load rather than warned about, because a config
+        // that *claims* to be constrained and is not is worse than one with no list at all.
+        if let Some(bad) = crate::tools_allowlist::check_list(&self.shell_allowlist)
+            .into_iter()
+            .next()
+        {
+            return Err(Error::Config(format!("tools.{}", bad.message())));
         }
         Ok(())
     }
@@ -7844,6 +7866,57 @@ model = "qwen-3.6-35b-a3b"
         // The file backend needs neither, which is the point of the default.
         let file = Config::from_toml_str("[memory]\nbackend = \"file\"\n").unwrap();
         file.memory.validate().unwrap();
+    }
+
+    /// `#2609`: `shell_allowlist = ["python3"]` was documented as constraining `shell` and was
+    /// actually "run arbitrary Python". An allow rule whose program's flags are a command is
+    /// refused at load — and the refusal names the entry as written, so the fix is obvious.
+    #[test]
+    fn an_allowlist_naming_an_interpreter_is_refused_at_load() {
+        for entry in [
+            "python3",
+            "python3.11",
+            "/usr/bin/env",
+            "mkfs.ext4",
+            "bash",
+            "sudo",
+        ] {
+            let cfg = Config::from_toml_str(&format!("[tools]\nshell_allowlist = [\"{entry}\"]\n"))
+                .unwrap();
+            let err = cfg.tools.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(entry) && err.contains("remove it and use a narrower program"),
+                "the refusal names the entry as written: {err}"
+            );
+        }
+
+        // A program a person would actually allowlist still loads — the list is about programs
+        // whose flags are a command, not "this program is dangerous".
+        let ok = Config::from_toml_str(
+            "[tools]\nshell_allowlist = [\"echo\", \"ls\", \"jq\", \"sha256sum\"]\n",
+        )
+        .unwrap();
+        ok.tools.validate().unwrap();
+
+        // `[]`, the shipped default, is untouched.
+        Config::from_toml_str("[tools]\nshell_allowlist = []\n")
+            .unwrap()
+            .tools
+            .validate()
+            .unwrap();
+    }
+
+    /// `#2609`: `git` still loads. It is refused for one reason — it runs hooks — and it is not on
+    /// the list because "git is dangerous", which is the danger classifier's own job.
+    #[test]
+    fn git_is_refused_for_running_hooks_not_for_being_dangerous() {
+        let bad = crate::tools_allowlist::check_entry("git").unwrap();
+        assert_eq!(bad.refusal, crate::tools_allowlist::Refusal::RunsHooks);
+        assert!(
+            bad.message().contains("hooks or script files"),
+            "{}",
+            bad.message()
+        );
     }
 
     /// `#802`: a transcript leaving this box for the internet is the same class of decision a
