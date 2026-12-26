@@ -1,0 +1,27 @@
+fix(routes): a route that failed stays benched across runs (#2608)
+
+`router.rs` kept `next` and the hop trail in memory, per run: the chain was
+rebuilt for every run, so every run, every cron tick, every flare and every
+`delegate` started at index 0 and re-paid the dead route's connect timeout —
+about fourteen seconds with `max_retries = 3` on a route that would not answer
+for another hour.
+
+One new table in `sessions.db`, beside `turn_routes` (which records which route
+served a turn — this answers the future). Keyed by route name.
+
+The policy in `route_health.rs`: a cooling-off ladder of 1/5/30 min by trip
+count, `provider.soft_trip_after` for the transient threshold (negative never
+trips), `provider.cooldown_secs` to replace the ladder, hard versus soft trip, a
+per-reason TTL, `Retry-After` beating the ladder, and a terminal state apart
+from a temporary one.
+
+The taxonomy the tree lacked: 402 and credit-exhaustion bodies are now a billing
+trip that hops instead of failing the run, a revoked credential is terminal, a
+plain wrong key benches nothing, a content-policy refusal hops without moving
+the score, a stream that reached the caller never trips, and Ctrl-C leaves the
+state alone. A run with every route benched still tries them all and still fails
+with the real reason.
+
+Surfaced where a person looks: `eclipse route health [--json] [--reset NAME]`,
+a `doctor` finding with the window, the last error and a fix naming the reset,
+and the dashboard's route list with the same state and the same reset.

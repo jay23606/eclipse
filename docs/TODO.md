@@ -17,15 +17,15 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.18**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). A delivery release on top of 0.38.17: a
-  file a reply handed over on its `MEDIA:` line is served wherever its lane wrote it — the store
-  records the delivered paths and the dashboard's read routes accept them (`#2602`) — and the
-  download route's 64 MiB refusal names the streaming route the Android app now fetches a delivered
-  clip from (`#2603`). The config shape does not move: **35**.
+- **0.38.19**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release on top of 0.38.18:
+  `context show -s` names the parts that fill the window (`#2610`), `shell_allowlist` refuses to
+  load when it names an interpreter (`#2609`), and a route that failed stays benched across runs
+  (`#2608`). The config shape moves to **36** — `provider.soft_trip_after` and
+  `provider.cooldown_secs` are new.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v36** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -69,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.19** | A repair release in three parts: `context show -s` prints the tool-spec, history and system-prompt estimates it was already summing, with a share each (`#2610`); `shell_allowlist` refuses to load when it names an interpreter or any other program whose flags are a command (`#2609`); and a route that failed stays benched across runs, with a cooling-off ladder, a per-reason TTL, a terminal state apart from a temporary one and a billing taxonomy that makes a 402 hop (`#2608`) |
 | **0.38.18** | A file a reply handed over on its `MEDIA:` line is servable wherever its lane wrote it: the store records the delivered paths beside `sessions.db` and the dashboard's fs read routes accept them, so a rendered clip streams and downloads instead of drawing a dead card (`#2602`); the download route's 64 MiB refusal names `/api/fs/stream`, which the Android app now fetches a delivered clip from in `Range` chunks (`#2603`) |
 | **0.38.17** | Compaction repairs: a stored handoff is reused by its recorded `seq` range and keeps the reason a judgement section is missing (`#2591`, `#2593`); a multi-turn session cuts an oversized newest turn at steps (`#2592`); defaults move to 45 s / 12 000 chars and `doctor` reports a rail that cannot fire (`#2594`); shell exit code decides `## Blocked` (`#2595`); a read-only run gets a stall line and stops at 120 calls (`#2596`); one scrollbar everywhere and the stray `.pr-body.md` removed (`#2597`, `#2598`) |
 | **0.38.16** | A delivered clip in the dashboard is capped on both axes and centred in a slot of its own: `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, so a portrait render no longer fills the column and pushes the transcript off the page (`#2586`) |
@@ -117,10 +118,17 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.18 is released**: a file a reply handed over on its `MEDIA:` line is served wherever its lane
-wrote it — the store records the delivered paths and the dashboard's read routes accept them — and
-the download route's 64 MiB refusal names the streaming route the Android app now fetches a delivered
-clip from — config shape unchanged at **35**.
+**0.38.19 is released**: a repair release in three parts — `context show -s` prints what fills the
+window (tool specs, history, system prompt, with shares) rather than only how full it is;
+`shell_allowlist` refuses to load when it names an interpreter or any other program whose flags are
+a command; and a route that failed stays benched across runs, in a new `route_health` table with a
+cooling-off ladder, a per-reason TTL, a terminal state apart from a temporary one, and a billing
+taxonomy that makes a 402 hop instead of failing the run — config shape **36**
+(`provider.soft_trip_after`, `provider.cooldown_secs`).
+
+**0.38.18** was the delivery release: a file a reply handed over on its `MEDIA:` line is served
+wherever its lane wrote it, and the download route's 64 MiB refusal names the streaming route the
+Android app now fetches a delivered clip from — config shape unchanged at **35**.
 
 **0.38.17** was the compaction and release-hygiene release (`#2591`–`#2598`), **0.38.16** the
 dashboard clip fix (`#2586`), **0.38.15** the one-prompt compaction fix (`#2582`), and **0.38.14** the
