@@ -17,11 +17,15 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.16**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). One fix on top of 0.38.15: a clip a turn
-  hands over is drawn inside a slot of its own and its player is capped on both axes (52 % of the
-  window's height at most, never wider than the column), so a 9:16 render reads as a clip rather
-  than a page two screens tall (`#2586`). The config shape does not move: **35**.
+- **0.38.17**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A compaction and release-hygiene release
+  on top of 0.38.16: a stored handoff is reused across turns and records why a judgement section
+  is missing (`#2591`, `#2593`), an oversized newest turn is cut at steps with two or more user
+  messages (`#2592`), the shipped compaction defaults are 45 s / 12 000 chars with `doctor`
+  reporting a rail that cannot fire (`#2594`), a shell result's own exit code decides its
+  Blocked entry (`#2595`), a run that only reads reports a stall and then stops (`#2596`), and the
+  dashboard draws one scrollbar everywhere while the stray `.pr-body.md` is gone (`#2597`, `#2598`).
+  The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -68,6 +72,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.17** | Compaction repairs: a stored handoff is reused by its recorded `seq` range and keeps the reason a judgement section is missing (`#2591`, `#2593`); a multi-turn session cuts an oversized newest turn at steps (`#2592`); defaults move to 45 s / 12 000 chars and `doctor` reports a rail that cannot fire (`#2594`); shell exit code decides `## Blocked` (`#2595`); a read-only run gets a stall line and stops at 120 calls (`#2596`); one scrollbar everywhere and the stray `.pr-body.md` removed (`#2597`, `#2598`) |
 | **0.38.16** | A delivered clip in the dashboard is capped on both axes and centred in a slot of its own: `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, so a portrait render no longer fills the column and pushes the transcript off the page (`#2586`) |
 | **0.38.15** | One-prompt sessions compact at step boundaries and `/compress` shrinks them; a provider context-overflow refusal is re-planned once and retried (or ends with the cause, estimate and next move), a quoted limit lowers the planning window, and `provider.max_tokens` is reserved before `compact_at` takes its share (`#2582`) |
 | **0.38.14** | The model pill names the route that actually answered the newest turn: `GET /api/sessions` rows carry `served` from `turn_routes`, and a hop away from the session's target paints the pill amber with the answering route and model, the target in its tooltip (`#2425`) |
@@ -114,12 +119,14 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.16 is released**: a clip a turn hands over is drawn in a slot of its own with its player
-capped on both axes — `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, centred — so a
-9:16 render no longer takes the whole transcript (`#2586`) — config shape unchanged at **35**.
+**0.38.17 is released**: a stored handoff is reused across turns and records why a judgement section
+is missing, an oversized newest turn is cut at steps even with older user messages, the shipped
+compaction defaults are 45 s / 12 000 chars with `doctor` naming a rail that cannot fire, `## Blocked`
+trusts the shell's own exit code, a read-only run says it is stalled and stops at 120 calls, and the
+dashboard has one scrollbar style — config shape unchanged at **35**.
 
-**0.38.15** was the one-prompt compaction fix (`#2582`), **0.38.14** the dashboard model-pill fix
-for fallback hops (`#2425`), and **0.38.13** remains the dashboard's design release.
+**0.38.16** was the dashboard clip fix (`#2586`), **0.38.15** the one-prompt compaction fix (`#2582`),
+and **0.38.14** the model-pill fix for fallback hops (`#2425`).
 
 0.38.13 remains the dashboard's design release: the dashboard wears one material from the rail to the composer — the
 session rail redrawn (glass header, one accented `New session`, `⌘N` and `/` as real keys, an
@@ -195,7 +202,10 @@ In this order:
    four internal pins (the CLI and the web crate on `eclipse-core`, the gateway on both), `Cargo.lock`,
    and the dated `CHANGELOG.md` section. Merge into `develop`.
 2. A pull request `develop` → `main`, merged with a **merge commit** — the branch policy refuses
-   anything but `develop` or `hotfix/*`, and a squash loses the shared history.
+   anything but `develop` or `hotfix/*`, and a squash loses the shared history. The body is written
+   outside the tree, `~/.hermes/cache/scratch/pr-body.md`, and handed over as `--body-file`: a
+   `.pr-body.md` beside `Cargo.toml` is one `git add -A` away from being published, which is how
+   0.38.11 shipped one (`#2598`).
 3. Tag that merge commit `vX.Y.Z` and push the tag. `release.yml` refuses a tag that is not an
    ancestor of `origin/main`, or one whose version disagrees with `Cargo.toml`.
 4. Wait for the workflow to attach the tarball and `SHA256SUMS`.
@@ -239,8 +249,11 @@ which is what the workflow's ancestor check exists to refuse.
     (at `compact_at`) and **manual** (`/compress`, alias `/compact`). 22d's `compare` therefore
     has no A/B reference left: it measures wall clock, size and fact retention against the
     transcript, which is the honest baseline.
-13. **Compaction defaults are 0.70 / 6 turns / 6000 chars.** (Amended in 0.37.2 from 0.85:
-    `context.compact_at` moved to 0.70 because the estimate rail ran above the real token budget.) The 20-turn tail was Max's 2026-11-29
+13. **Compaction defaults are 0.70 / 6 turns / 12 000 chars, judge 45 s.** (Amended in 0.37.2 from 0.85:
+    `context.compact_at` moved to 0.70 because the estimate rail ran above the real token budget; amended
+    in 0.38.17 (`#2594`): `handoff_chars` moved from 6 000 to 12 000 and `judge_timeout_secs` from 20
+    to 45, because a 574-message drop already projected to ~5 750 characters before the judgement
+    section and a local thinking judge needed more than 20 s to answer.) The 20-turn tail was Max's 2026-11-29
     decision, held open until 22d had numbers from Eclipse's own sessions. It has them (2026-12-09):
     session `1796819126949-1689556-0` reached 286K of a 328K window at 87% with nothing compacted,
     and after a manual `/compress` — 12 turns and 222 messages replaced by a 5 933-char handoff —

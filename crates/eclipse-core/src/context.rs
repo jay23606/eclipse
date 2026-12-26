@@ -8,13 +8,15 @@
 //! Trimming drops whole *turns* (a user message and everything the agent did in answer,
 //! tool calls and their results included) from the oldest end, so a tool call is never
 //! separated from its result. The system prompt and the tool definitions are always
-//! sent, and the latest turn is always kept, even if it alone exceeds the budget. The
-//! stored session is not modified; only the request is shortened.
+//! sent, and the latest turn is always kept — cut at its own steps when it alone is larger
+//! than the rail or the tail budget will pay for. The stored session is not modified; only
+//! the request is shortened.
 //!
 //! A history with a single user message has no turn boundary to cut at, so there the cut moves
 //! inside the turn to *steps* — an assistant message with the tool results that answer it —
 //! keeping the ask and the newest steps and dropping the middle (`#2582`). A step is cut whole
-//! for the same reason a turn is.
+//! for the same reason a turn is. The newest turn of a longer history is cut the same way when it
+//! is the thing that does not fit (`#2592`).
 //!
 //! What replaces the dropped turns in the system prompt is the compiled handoff
 //! ([`crate::compact`]) and, under it, [`compiled_tail`]'s note about what was left out. The
@@ -529,7 +531,8 @@ fn step_units(history: &[Message]) -> Vec<Unit> {
 
 /// Fill the verbatim tail newest-first from `units`, and say where it starts.
 ///
-/// The newest unit is kept unconditionally; older ones only while at most `keep` units are kept
+/// The newest unit — the newest turn, or the newest step when a turn was cut (`#2592`) — is kept
+/// unconditionally; older ones only while at most `keep` units are kept
 /// and they fit — in the request's rail (a forced plan has none), and in the tail's own token
 /// budget (`#1315`), whichever ends first. Returns where the tail starts in the history, what the
 /// request has spent by then (starting from `used`) and what the tail alone spent. One loop for
@@ -579,9 +582,11 @@ fn fill_tail(
 /// spending the last of it on one more recent turn. A first turn that costs more than half
 /// the budget is not reserved for — an enormous pasted prompt is not worth starving the live
 /// state for — and the tail then takes what it can, which is the oldest-turns-go behaviour
-/// this replaced. A turn is never split, so a tool call cannot be separated from its result. A
-/// history with one user message is cut at steps instead (`#2582`, see [`step_units`]): the same
-/// head and tail rules, with a step where a turn was.
+/// this replaced. A turn is never cut between a tool call and its result: a split falls on a
+/// step boundary. A history with one user message is cut at steps instead (`#2582`, see
+/// [`step_units`]): the same head and tail rules, with a step where a turn was. So is a history
+/// whose newest turn alone is larger than the rail or the tail budget will pay for (`#2592`),
+/// which is what a second message used to cost it.
 /// The plan a manual compaction asks for: keep the first turn and the newest `protect_last_n`
 /// turns verbatim and replace everything between them with the handoff, whether or not the
 /// request would have fitted. It is the same calculation with the *rail* taken out of the
@@ -590,7 +595,8 @@ fn fill_tail(
 /// `tail_budget_tokens` still applies, and that is deliberate (`#1315`): `/compress` is asked for
 /// when the tail is what does not fit, so a forced compaction that kept every one of
 /// `protect_last_n` turns regardless of what they cost would be the very failure it is called to
-/// fix. The newest turn is always kept, whatever it costs.
+/// fix. The newest turn is always kept — cut at its own steps when it alone is more than the tail
+/// budget can pay (`#2592`) — whatever it costs.
 pub fn plan_forced(
     system: &Message,
     history: &[Message],
@@ -634,9 +640,9 @@ pub fn plan_windows(
 ///
 /// `forced` is a manual compaction: the person asked for it, so the budget does not get a vote —
 /// the head and the newest `protect_last_n` turns are kept and everything between them goes,
-/// whatever the history costs. Everything else (which turns count as a turn, that a turn is never
-/// split, that a `protect_last_n` of 0 still keeps one) is shared, which is what keeps the two
-/// paths from drifting.
+/// whatever the history costs. Everything else (which turns count as a turn, that a cut never
+/// separates a tool call from its result, that a `protect_last_n` of 0 still keeps one) is shared,
+/// which is what keeps the two paths from drifting.
 fn plan(
     system: &Message,
     history: &[Message],
@@ -659,23 +665,20 @@ fn plan(
     // `#2582`: one user message is the whole conversation, and no turn boundary exists to cut at
     // — the shape of every one-prompt agentic run, a hundred assistant and tool messages after a
     // single ask. The latest turn is still never sacrificed, so the cut moves inside it: to the
-    // *steps*, with the ask as the head and the newest steps as the tail. Two or more turns keep
-    // the turn-boundary cut exactly as it was.
+    // *steps*, with the ask as the head and the newest steps as the tail.
     let by_steps = starts.len() < 2;
-    let (units, first_end) = if by_steps {
-        let steps = step_units(history);
-        // No assistant message is no step, and the ask alone is nothing to choose between. One
-        // step is no more: with a single step there is no middle, and an ask too large to reserve
-        // for must not be dropped just because it is the only other thing in the history.
-        if steps.len() < 2 {
-            return nothing;
-        }
-        let first_step = steps[0].0;
-        (steps, first_step)
+    let steps = if by_steps {
+        step_units(history)
     } else {
-        (turn_units(history, &starts), starts[1])
+        Vec::new()
     };
-
+    // No assistant message is no step, and the ask alone is nothing to choose between. One step is
+    // no more: with a single step there is no middle, and an ask too large to reserve for must not
+    // be dropped just because it is the only other thing in the history.
+    if by_steps && steps.len() < 2 {
+        return nothing;
+    }
+    let first_end = if by_steps { steps[0].0 } else { starts[1] };
     let head_cost: usize = history[..first_end]
         .iter()
         .map(estimate_message_tokens)
@@ -686,6 +689,37 @@ fn plan(
         head_cost
     } else {
         0
+    };
+    // What the tail can still spend on the unit it keeps newest, on top of `used` and the head's
+    // reservation. `fill_tail` keeps that unit whatever it costs, so this is the test for whether
+    // keeping it whole is still inside the rail and the tail's own budget.
+    let newest_fits = |cost: usize| {
+        (tail_budget_tokens == 0 || cost <= tail_budget_tokens)
+            && (forced || used + reserve + cost <= budget_tokens)
+    };
+    // `#2592`: two or more user messages cut at turn boundaries — except when the newest turn alone
+    // is larger than the tail may keep. A count of turns is not a size either, so that turn is cut
+    // at its own steps by the one-turn rule above: the first turn stays the head, the newest steps
+    // of the newest turn become the tail and the middle of that turn is dropped. A turn of one
+    // step, or one whose newest step alone overruns the tail, stays whole — there is nothing
+    // inside it to cut to, and its user message is worth more than the assistant row after it.
+    let mut split_newest = false;
+    let units = if by_steps {
+        steps
+    } else {
+        let turns = turn_units(history, &starts);
+        let &(newest_start, newest_cost) = turns.last().expect("a turn for every user message");
+        let inside = step_units(&history[newest_start..]);
+        let newest_step_fits = inside.last().is_some_and(|&(_, cost)| newest_fits(cost));
+        if !newest_fits(newest_cost) && inside.len() >= 2 && newest_step_fits {
+            split_newest = true;
+            inside
+                .into_iter()
+                .map(|(start, cost)| (newest_start + start, cost))
+                .collect()
+        } else {
+            turns
+        }
     };
 
     let keep = protect_last_n.max(1);
@@ -716,13 +750,22 @@ fn plan(
         tail_start,
         tail_tokens: tail_spend,
         tail_budget_tokens,
-        // The units the drop covers: turns, or — in a one-turn history — the steps that stand in
-        // for them, so a step-level cut still reports a count and the compiled note names it.
+        // The units the drop covers: turns, or — in a one-turn history, and inside the newest turn
+        // when it is cut — the steps that stand in for them, so a step-level cut still reports a
+        // count and the compiled note names it. A newest turn that is cut counts as one turn of the
+        // session whether part of it is kept or not.
         dropped: Trimmed {
-            turns: units
-                .iter()
-                .filter(|&&(s, _)| s >= head_end && s < tail_start)
-                .count(),
+            turns: if split_newest {
+                starts
+                    .iter()
+                    .filter(|&&s| s >= head_end && s < tail_start)
+                    .count()
+            } else {
+                units
+                    .iter()
+                    .filter(|&&(s, _)| s >= head_end && s < tail_start)
+                    .count()
+            },
             messages: tail_start - head_end,
         },
     }
@@ -1547,6 +1590,24 @@ mod tests {
         h
     }
 
+    /// A session with two user messages: the ask, then a steer, whose turn is `steps` tool calls
+    /// with `result_chars`-long results — the shape of a run that kept working after a steer
+    /// (`#2592`). Message 1 is the steer: the newest turn starts there.
+    fn steered(steps: usize, result_chars: usize) -> Vec<Message> {
+        let mut h = vec![
+            Message::user("fix the build and keep the gate green"),
+            Message::user("also fix the lints while you are in there"),
+        ];
+        for i in 0..steps {
+            h.push(call(&format!("c{i}")));
+            h.push(Message::tool_result(
+                format!("c{i}"),
+                format!("{}{i}", "r".repeat(result_chars)),
+            ));
+        }
+        h
+    }
+
     /// Every tool call in `msgs` has its result in `msgs`, and no result stands without its call.
     fn assert_paired(msgs: &[Message], why: &str) {
         let calls: Vec<_> = msgs
@@ -1769,6 +1830,115 @@ mod tests {
                 && text.ends_with('C'),
             "head and tail kept, the marker names the cut: {text:.120}"
         );
+    }
+
+    /// `#2592`: a second user message put the planner back on turn boundaries, and a turn was never
+    /// split — so a run that kept working after a steer kept its whole newest turn, however large,
+    /// and grew to the rail with nothing left to drop but the first ask. The newest turn larger
+    /// than the tail budget and the rail is now cut at its own steps: the ask is still the head,
+    /// the newest steps are the tail, the middle of that turn goes, and the request that goes out
+    /// fits.
+    #[test]
+    fn a_second_turn_larger_than_the_tail_budget_is_cut_at_steps_and_fits_the_rail() {
+        let h = steered(40, 400);
+        let sys = Message::system("be helpful");
+        let budget = 1_500;
+        assert!(
+            total(&h) > budget * 2,
+            "the newest turn is far over the rail"
+        );
+        let w = plan_windows(&sys, &h, budget, 0, 4, budget);
+
+        assert!(w.drops_anything(), "a two-message run is cut: {w:?}");
+        assert_eq!(w.head_end, 1, "the ask is the head, whole");
+        assert_eq!(h[w.head_end].role, Role::User);
+        assert!(
+            w.tail_start > 1,
+            "the cut is inside the steered turn, not before it: {w:?}"
+        );
+        assert_eq!(
+            h[w.tail_start].role,
+            Role::Assistant,
+            "the tail opens on a step, never on a tool result"
+        );
+        assert_eq!(h.len() - w.tail_start, 8, "the newest four steps: {w:?}");
+        assert_eq!(w.dropped.messages, w.tail_start - w.head_end);
+        assert_eq!(w.dropped.turns, 1, "the steered turn is what went");
+        assert!(
+            w.tail_tokens <= budget,
+            "the tail spent {} of a {budget} budget",
+            w.tail_tokens
+        );
+
+        let sent = assemble(&sys, &h, w, None);
+        assert_eq!(sent[1], h[0], "the ask is verbatim");
+        assert_eq!(sent[1].role, Role::User, "the request starts on a user row");
+        assert_eq!(&sent[2..], &h[w.tail_start..], "then the newest steps");
+        assert_paired(&sent, "the request");
+        assert!(
+            total(&sent) <= budget,
+            "the request grew to {} of a {budget}-token rail",
+            total(&sent)
+        );
+    }
+
+    /// The same rule on the forced path (`/compress`, overflow recovery), where the rail does not
+    /// get a vote: an oversized newest turn is cut at steps down to the tail budget, with the ask
+    /// kept whole and a call beside its result on both sides of the drop.
+    #[test]
+    fn a_forced_plan_cuts_an_oversized_newest_turn_at_steps_by_the_same_rule() {
+        let h = steered(30, 2_000);
+        let sys = Message::system("s");
+        let step = total(&h[2..4]);
+        let tail_budget = step * 2 + step / 2;
+        let w = plan_forced(&sys, &h, 6, tail_budget);
+
+        assert!(w.drops_anything(), "{w:?}");
+        assert_eq!(w.head_end, 1, "the ask is still kept whole");
+        assert!(w.tail_start > 1, "the cut is inside the newest turn: {w:?}");
+        assert!(
+            w.tail_tokens <= tail_budget,
+            "the tail spent {} of a {tail_budget} budget",
+            w.tail_tokens
+        );
+        assert_eq!(
+            h.len() - w.tail_start,
+            4,
+            "two whole steps fit the budget and a third does not: {w:?}"
+        );
+        assert_eq!(h[w.tail_start].role, Role::Assistant);
+        assert_paired(&assemble(&sys, &h, w, None), "the compacted request");
+    }
+
+    /// The trajectory from the issue: two user messages, then a run that keeps adding steps. The
+    /// request is planned at steps once the newest turn outgrows the tail, so it stays inside the
+    /// rail instead of climbing towards it a turn at a time.
+    #[test]
+    fn a_steered_run_stays_under_the_rail_as_its_newest_turn_grows() {
+        let sys = Message::system("be helpful");
+        let budget = 1_000;
+        let mut base = None;
+        for steps in [20, 40, 80, 160] {
+            let h = steered(steps, 400);
+            assert!(total(&h) > budget * 2, "steps {steps} is over the rail");
+            let w = plan_windows(&sys, &h, budget, 0, 4, 0);
+            let sent = assemble(&sys, &h, w, None);
+            assert!(w.drops_anything(), "steps {steps}: {w:?}");
+            let spent = total(&sent);
+            assert!(
+                matches!(sent[1].role, Role::User | Role::Assistant),
+                "steps {steps}: the request starts on a tool result"
+            );
+            assert!(
+                spent <= budget,
+                "steps {steps}: the request grew to {spent} of a {budget}-token rail"
+            );
+            assert_eq!(
+                spent,
+                *base.get_or_insert(spent),
+                "steps {steps}: the request grows with the run instead of holding at the rail"
+            );
+        }
     }
 
     /// `#2582`: a refusal that says the prompt is too long is recognised by its words, in any

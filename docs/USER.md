@@ -2540,6 +2540,12 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   the twelfth identical call in one turn is a sentence and the twenty-fourth ends the run. The
   sentence says what to do instead: `sleep` and check again *inside* one call, within
   `shell_timeout_secs`.
+- **A run that keeps reading something different every time is still a stall** (`#2596`). Sixty
+  tool calls in a row that write no file and move no plan step earn one sentence in the transcript
+  and a `stall:` line in the journal, naming the mix of calls; at a hundred and twenty the turn
+  stops with the same sentence and what the run was doing. Any successful `write_file`, `patch` or
+  plan-step change starts the count again, and a run whose tool set has no write tool or plan step
+  is never told.
 - **Ctrl-C stops the run** instead of killing the process: `[cancelled]` goes to stderr and
   the exit code is `130`. What it stops, in detail:
   - **The model request.** The request is dropped, which closes the connection — a server
@@ -5934,7 +5940,9 @@ answer named one, and the refusal names the size that was sent, the cap and what
 
 A run that is **one prompt** — a single message followed by many tool calls — has no turn boundary
 to cut at, and compaction cuts between *steps* (an assistant message with its tool results) instead,
-with the same head and tail rules; `/compress` shrinks such a session too. If the endpoint still
+with the same head and tail rules; `/compress` shrinks such a session too. The newest turn is cut
+at its steps the same way whenever it is larger than the tail budget, even when older user messages
+exist (`#2592`). If the endpoint still
 refuses a request as longer than its window (HTTP 400 or 422 naming the context length), the turn is
 re-planned once with the middle compacted and sent again; a second refusal ends the turn with the
 cause, the estimate and the next move instead of a bare HTTP 400. A limit the refusal quotes becomes
@@ -5944,11 +5952,18 @@ reserved out of the window before `compact_at` takes its share.
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back
 at the transcript.
-It is bounded by `[context] handoff_chars` (6000) and stamped with the compiler version, so the
+It is bounded by `[context] handoff_chars` (12000) and stamped with the compiler version, so the
 same dropped turns always produce the same bytes. `eclipse sessions show <id>` prints it.
 
 That handoff is stored as the session's **memory** (the `memory` row in `sessions.db`) and reused in later runs
-of the same session without recompiling, as long as it still covers the turns that need dropping.
+of the same session without recompiling, as long as it still covers the turns that need dropping —
+the covered range is recorded by the transcript's own message numbers (`covered_from`/`covered_to`),
+so a repeated drop range reuses the stored document instead of paying the judgement call again
+(`#2591`). A handoff compiled without a judgement section records why it has none (timeout, provider
+error, the validator's refusal, or no room for the section), and the same sentence goes on the
+`compaction:` journal line (`#2593`). A `shell` result's own first line (`exit code: N`) decides
+whether the call is listed under `## Blocked`, so a successful read whose stdout quotes `error:` is
+no longer listed as a failure (`#2595`).
 It is:
 
 - **per session**: never shared with other sessions, and deleted with its session;
@@ -5988,9 +6003,10 @@ sessions.
 `[context] judge` (on by default) is what makes compaction *compute plus model* rather than compute
 alone: the document is compiled deterministically, and this adds the reasoning that a transcript
 of commands and files cannot carry. It is the only part of compaction that spends a provider
-request — **one** non-streamed call per dropped range, to the auxiliary route (`provider.aux`, else
-the primary model), bounded by `judge_timeout_secs` (20). `judge = false` for a process that must
-spend nothing; the handoff is then exactly what the compiler produced.
+request — **one** non-streamed call per dropped range, to the `[provider] judge` route
+(`provider.aux` when `judge` is unset, else the primary provider), bounded by `judge_timeout_secs`
+(45). `judge = false` for a process that must spend nothing; the handoff is then exactly what the
+compiler produced. `eclipse context show` names the route actually used and the handoff budget.
 
 It asks one question — the wording is fixed and shipped in the binary — for at most eight bullets
 saying **why** the work went the way it did: the reasoning that settled something, the constraint

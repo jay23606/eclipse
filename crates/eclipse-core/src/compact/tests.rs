@@ -1723,3 +1723,105 @@ fn the_budget_nudge_is_scaffolding_and_the_summary_is_not() {
         "the nudge was projected as a user row: {digest}"
     );
 }
+
+/// `#2595`: a `shell` result's own contract is the line the tool writes first — `exit code: N` —
+/// not the words in its stdout. `sed` and `grep` readings of source quote `error:` and
+/// `no such file or directory` all the time, and those quotes were read as the call's verdict.
+#[test]
+fn a_shell_result_that_states_exit_code_zero_is_ok_whatever_its_stdout_quotes() {
+    let limits = Limits::default();
+    // What `sed` and `grep` actually printed on the live session: source lines that quote an
+    // `error:` and a `no such file or directory`, under a head that says the command exited 0.
+    let result = [
+        "exit code: 0",
+        "stdout:",
+        "    let failed = match outcome {",
+        "        _ => anyhow::bail!(\"error: no such file or directory\"),",
+        "    };",
+        "    // Error: not allowed here, failed to panic!",
+        "",
+        "stderr:",
+        "",
+    ]
+    .join("\n");
+
+    let outcome = result_from(&result, &limits);
+
+    assert!(
+        outcome.ok,
+        "a command that exited 0 was classified failed: status {:?}, excerpt {:?}",
+        outcome.status, outcome.excerpt
+    );
+    assert_eq!(outcome.status, "exit 0");
+}
+
+/// `#2595`: and the other direction — a stated non-zero status is failed even when the command's
+/// own stdout reads like a success, because the status is what happened.
+#[test]
+fn a_shell_result_that_states_exit_code_one_is_failed_whatever_its_stdout_says() {
+    let limits = Limits::default();
+    let result = "exit code: 1\nstdout:\nall tests passed\neverything is fine\n\nstderr:\n";
+
+    let outcome = result_from(result, &limits);
+
+    assert!(
+        !outcome.ok,
+        "a command that exited 1 was classified ok: status {:?}, excerpt {:?}",
+        outcome.status, outcome.excerpt
+    );
+    assert_eq!(outcome.status, "ERROR exit 1");
+}
+
+/// `#2595`: the outcome the ledger reads, end to end. Three successful `sed`/`grep` readings of
+/// source were listed under `## Blocked` — the next session was told they failed and re-read the
+/// same files. A transcript of successes compiles to a handoff with no blocked section at all.
+#[test]
+fn a_handoff_of_successful_source_reads_has_no_blocked_section() {
+    let mut messages = vec![Message::user("find where uploads are served")];
+    for (index, command) in [
+        "sed -n '1660,1735p' crates/app/src/app.rs",
+        "grep -n 'pub async fn download' crates/app/src/fs.rs",
+        "eclipse gateway status 2>&1 | head -60",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.push(Message::assistant_tool_calls(
+            None,
+            vec![call(
+                &format!("c{index}"),
+                "shell",
+                &format!(r#"{{"command":{}}}"#, serde_json::json!(command)),
+            )],
+        ));
+        messages.push(Message::tool_result(
+            format!("c{index}"),
+            [
+                "exit code: 0",
+                "stdout:",
+                "/// The sign-in page. `hint` is empty when the request had no error:",
+                "/// no header was sent.",
+                "fn page() { let _ = std::fs::read(\"no such file or directory\"); }",
+                "",
+                "stderr:",
+                "",
+            ]
+            .join("\n"),
+        ));
+    }
+
+    let text = compile(&messages, &Options::new("s", 20_000));
+
+    assert!(
+        !text.contains(BLOCKED_HEADING),
+        "successes were reported as blocked:\n{text}"
+    );
+    assert!(
+        text.contains(COMMANDS_HEADING) && text.contains("succeeded"),
+        "the commands are listed and recorded as having succeeded:\n{text}"
+    );
+    assert!(
+        !text.contains("ERROR"),
+        "no call is labelled an error:\n{text}"
+    );
+}

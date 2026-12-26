@@ -464,6 +464,59 @@ move it into place, or say plainly what is done and what is not."
     Some(note.to_string())
 }
 
+/// `#2596`: how many tool calls may pass with no file write and no plan step moved before the run
+/// says so in its own transcript.
+///
+/// Counted in *calls*, not requests: one reply can read ten files, and a model that re-reads the
+/// same material is exactly the pathology — the live run behind this issue spent 254 `shell` and
+/// 129 `read_file` calls over 151 requests and changed no file. Sixty is long enough that honest
+/// exploration reaches an edit first, and short enough to catch a run that has been reading for an
+/// hour.
+const STALL_STEPS: usize = 60;
+
+/// Past the second `STALL_STEPS` the turn stops. The line is the part that must exist even when
+/// the stop does not, so the stop is a separate, larger number: a run that was told and carried on
+/// has had its warning.
+const STALL_STOP_STEPS: usize = STALL_STEPS * 2;
+
+/// How many of the stalled calls' names the stop sentence spells out.
+const STALL_NAMED: usize = 4;
+
+/// `#2596`: the line a stalled run earns — what it has been doing, and what would end the stall.
+fn stall_note(steps: usize, calls: &HashMap<String, usize>, stop_at: usize) -> String {
+    format!(
+        "You have spent {steps} tool calls in a row without writing a file or moving a plan step \
+         ({mix}). Reading is not progress on its own: if you have what you need, make the change; \
+         if what you need is not there yet, say what you know and ask for it. At {stop_at} calls \
+         this run stops.",
+        mix = stall_mix_line(calls)
+    )
+}
+
+/// `#2596`: the sentence the turn ends on, naming what it was doing rather than only how many
+/// steps it spent — the same rule `#1277` set for a failing gate.
+fn stall_stop_sentence(steps: usize, calls: &HashMap<String, usize>) -> String {
+    format!(
+        "{steps} tool calls in a row without writing a file or moving a plan step ({mix}); the run \
+         was reading rather than working",
+        mix = stall_mix_line(calls)
+    )
+}
+
+/// The most-called few of a stall, as "read_file ×12, shell ×9": the evidence, not a list of
+/// everything. Sorted by count and then by name, so the same window is the same sentence every
+/// time.
+fn stall_mix_line(calls: &HashMap<String, usize>) -> String {
+    let mut counts: Vec<(&String, &usize)> = calls.iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    counts.truncate(STALL_NAMED);
+    counts
+        .iter()
+        .map(|(name, n)| format!("`{name}` ×{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The configured system prompt followed by each plugin's prompt fragments, separated by a
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
 /// The route the next run starts from (`#942`).
@@ -1334,7 +1387,7 @@ impl Agent {
             protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
-            handoff_chars: 6_000,
+            handoff_chars: 12_000,
             body_budget: crate::context::REQUEST_BODY_BUDGET_BYTES,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1345,7 +1398,7 @@ impl Agent {
             approval_timeout: None,
             autotitle: false,
             compact_forced: std::sync::atomic::AtomicBool::new(false),
-            judge_timeout: std::time::Duration::from_secs(20),
+            judge_timeout: std::time::Duration::from_secs(45),
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
@@ -4794,11 +4847,18 @@ Rules, and an answer that breaks them is thrown away whole:
                 )
             });
         if let Some(h) = stored {
-            let status = match &h.judgement {
-                Some(j) => JudgementStatus::Used {
+            // `#2593`: a stored record that carries no section carries the reason it has none, and
+            // the readout says that rather than "off" — the pass *was* asked for, and this
+            // request is not the one to pretend otherwise.
+            let status = match (&h.judgement, &h.judgement_note) {
+                (Some(j), _) => JudgementStatus::Used {
                     bullets: j.text.lines().count(),
                 },
-                None => JudgementStatus::Off,
+                (None, Some(why)) if why.starts_with("the judgement call") => {
+                    JudgementStatus::Failed(why.clone())
+                }
+                (None, Some(why)) => JudgementStatus::Rejected(why.clone()),
+                (None, None) => JudgementStatus::Off,
             };
             // `#2425`: which rail fired, and when. A handoff carries `generated_at_ms`, but a
             // compaction nothing wrote a line for had to be reconstructed by content-matching.
@@ -4822,7 +4882,7 @@ Rules, and an answer that breaks them is thrown away whole:
         }
         let turns = &history[dropped];
         let (status, judgement) = if self.judge {
-            // `#1945`: the judgement call can take its whole `judge_timeout` (20 s by default).
+            // `#1945`: the judgement call can take its whole `judge_timeout` (45 s by default).
             // A stop that arrives inside it drops the request here instead of holding the run —
             // and the session lock — open for an answer nobody is waiting for.
             let judged = tokio::select! {
@@ -4876,35 +4936,59 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             None
         };
-        let mut memory = MemoryStatus::NotUsed;
-        if let Some(id) = session_id {
-            let kept = judgement.map(|text| crate::session::Judgement {
+        // `#2593`: the *outcome* of the pass is kept, not only broadcast. A handoff with no
+        // section records why it has none, so a record with `judgement: null` no longer reads the
+        // same as a compaction that was never asked to judge — which is what a session that paid
+        // for the call on every turn looked like.
+        let judged = match (judgement, &status) {
+            (Some(text), _) => crate::session::JudgementOutcome::Used(crate::session::Judgement {
                 text,
                 model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
                 generated_at_ms: crate::session::now_ms(),
-            });
-            memory = match self
-                .store
-                .save_handoff(id, trimmed, span, &handoff, kept, plan_revision)
-            {
-                Ok(()) => {
-                    // `#2425`: one journal line per compaction, naming the rail that fired, with the
-                    // time the handoff carries so "when did it compact" is the line itself.
-                    let at_ms = crate::session::now_ms();
-                    tracing::info!(
-                        session = %id,
-                        dropped_turns = trimmed.turns,
-                        dropped_messages = trimmed.messages,
-                        covered_from = ?span.0,
-                        covered_to = ?span.1,
-                        rail = %self.rail_label(),
-                        generated_at_ms = at_ms,
-                        "compaction: wrote a handoff for the dropped turns"
-                    );
-                    MemoryStatus::Saved
-                }
-                Err(e) => MemoryStatus::SaveFailed(e.to_string()),
+            }),
+            (None, JudgementStatus::Off) => crate::session::JudgementOutcome::NotAsked,
+            (None, JudgementStatus::Failed(why) | JudgementStatus::Rejected(why)) => {
+                crate::session::JudgementOutcome::Missing(why.clone())
+            }
+            // The pair is built together above, so "used" with no text cannot happen. Saying
+            // nothing is honest where a guessed reason would not be.
+            (None, JudgementStatus::Used { .. }) => crate::session::JudgementOutcome::NotAsked,
+        };
+        let mut memory = MemoryStatus::NotUsed;
+        if let Some(id) = session_id {
+            // What the journal line says about the pass: the reason when there is one, and
+            // "section"/"off" when there is not. The same sentence the record keeps, so the two
+            // readouts cannot disagree.
+            let judged_line = match &judged {
+                crate::session::JudgementOutcome::NotAsked => "off".to_string(),
+                crate::session::JudgementOutcome::Used(_) => "section".to_string(),
+                crate::session::JudgementOutcome::Missing(why) => why.clone(),
             };
+            memory =
+                match self
+                    .store
+                    .save_handoff(id, trimmed, span, &handoff, judged, plan_revision)
+                {
+                    Ok(()) => {
+                        // `#2425`: one journal line per compaction, naming the rail that fired, with the
+                        // time the handoff carries so "when did it compact" is the line itself.
+                        // `#2593`: and naming what became of the judgement pass on this compaction.
+                        let at_ms = crate::session::now_ms();
+                        tracing::info!(
+                            session = %id,
+                            dropped_turns = trimmed.turns,
+                            dropped_messages = trimmed.messages,
+                            covered_from = ?span.0,
+                            covered_to = ?span.1,
+                            rail = %self.rail_label(),
+                            judgement = %judged_line,
+                            generated_at_ms = at_ms,
+                            "compaction: wrote a handoff for the dropped turns"
+                        );
+                        MemoryStatus::Saved
+                    }
+                    Err(e) => MemoryStatus::SaveFailed(e.to_string()),
+                };
         }
         Ok((
             format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed)),
@@ -5583,6 +5667,19 @@ impl Agent {
         Ok(())
     }
 
+    /// Store a note this run says about itself, and push the very copy the next request reads.
+    ///
+    /// `#2591`: the copy is stamped with the `seq` the store allocated. Pushed bare, every window
+    /// whose last message was one of these notes answered [`span_of`] with `(None, None)`, so a
+    /// stored handoff could never cover the drop it was compiled from and every turn recompiled.
+    fn push_note(&self, session_id: &str, history: &mut Vec<Message>, note: Message) -> Result<()> {
+        let seq = self.store.append_seq(session_id, &note)?;
+        let mut note = note;
+        note.seq = Some(seq as u64);
+        history.push(note);
+        Ok(())
+    }
+
     /// `#1620`'s run-end rung: the project's own `build`, asked what this run's writes broke.
     ///
     /// `None` in every case where there is nothing to say, and each one is a decision the issue left
@@ -5870,6 +5967,34 @@ impl Agent {
         // rebuilt request is measured, and it is what makes the next plan a forced one.
         let mut recovered_turn: Option<usize> = None;
         let mut recovery: Option<OverflowRecovery> = None;
+        // `#2596`: the steps since the last thing that moved the world. The three guards above need
+        // a *repeat* to fire — a streak of identical calls, a short cycle, the rate of one call —
+        // and a model that keeps asking different questions about the same material never repeats
+        // itself, so none of them sees a run that read for an hour and wrote nothing. `stalled_steps`
+        // is the evidence, `stall_mix` is what it was doing, and `stall_said` keeps the line to one.
+        let mut stalled_steps = 0usize;
+        let mut stall_mix: HashMap<String, usize> = HashMap::new();
+        let mut stall_said = false;
+        // A run with no write tool and no plan has nothing it *could* use to move the world — its
+        // whole job may be to answer a question — and a sentence about not having written anything
+        // would be a sentence about the configuration. Read once: the registry does not change.
+        let may_stall = {
+            let names = self.tools.names();
+            names
+                .iter()
+                .any(|n| n == "write_file" || n == "patch" || n == "plan")
+        };
+        // The plan revision this run last saw. A step that moved is work someone can see, so it
+        // clears the count with a write.
+        let mut plan_seen = if may_stall {
+            self.store
+                .plan(session_id)
+                .ok()
+                .flatten()
+                .map(|p| p.revision)
+        } else {
+            None
+        };
         // A counter rather than `for turn in 0..budget`: the recovery repeats a turn, and a turn the
         // endpoint refused did not use up an iteration the model never got to answer.
         let mut next_turn = 0;
@@ -5893,6 +6018,25 @@ impl Agent {
             let hops_before = router.map(|r| r.hops().len()).unwrap_or(0);
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
+            }
+            // `#2596`: a plan step that moved is work the world can see, so it clears the count the
+            // same way a write does. Read once per turn rather than per call: a call inside this
+            // one cannot have moved it yet, and the store is the truth about the plan rather than
+            // the tool's own name — a step moved by anything else counts too.
+            let plan_now = if may_stall {
+                self.store
+                    .plan(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.revision)
+            } else {
+                None
+            };
+            if plan_now != plan_seen {
+                plan_seen = plan_now;
+                stalled_steps = 0;
+                stall_mix.clear();
+                stall_said = false;
             }
             // `#646`: the iteration boundary — the one point where a message can join the
             // conversation without rewriting a request that is already streaming. After the
@@ -6493,9 +6637,7 @@ impl Agent {
                 crate::hooks::TurnAction::RetryWithFeedback(feedback) => {
                     // The answer is discarded and the note joins the history as a user message,
                     // so the stored session reads as if the retry were the first attempt.
-                    let note = Message::user(feedback);
-                    self.store.append(session_id, &note)?;
-                    history.push(note);
+                    self.push_note(session_id, &mut history, Message::user(feedback))?;
                     *turns = turn + 1;
                     continue;
                 }
@@ -6504,9 +6646,15 @@ impl Agent {
                     return Err(Error::Stopped(reason));
                 }
             }
-            self.store.append(session_id, &reply)?;
-            history.push(reply.clone());
-            let reply_seq = self.store.last_seq(session_id)?;
+            // `#2591`: the seq the store allocated is the seq the message in `history` carries.
+            // Pushed bare, every window whose last message was appended in this same run — which is
+            // every window in a running session — answered `span_of` with `(None, None)`, so no
+            // stored handoff ever covered the drop it was compiled from: each request compiled and
+            // stored a fresh one, and the judgement call was paid again on every turn.
+            let reply_seq = self.store.append_seq(session_id, &reply)?;
+            let mut stored_reply = reply.clone();
+            stored_reply.seq = Some(reply_seq as u64);
+            history.push(stored_reply);
 
             if reply.tool_calls.is_empty() {
                 let mut text = reply.content.unwrap_or_default();
@@ -6523,13 +6671,15 @@ impl Agent {
                                 error: error.clone(),
                                 retrying: true,
                             });
-                            let note = Message::user(format!(
-                                "That reply does not match the JSON schema you were given: {error}
+                            self.push_note(
+                                session_id,
+                                &mut history,
+                                Message::user(format!(
+                                    "That reply does not match the JSON schema you were given: {error}
 \
-                                 Reply again with only the JSON value — no prose, no code fence."
-                            ));
-                            self.store.append(session_id, &note)?;
-                            history.push(note);
+                                     Reply again with only the JSON value — no prose, no code fence."
+                                )),
+                            )?;
                             *turns = turn + 1;
                             continue;
                         }
@@ -6614,9 +6764,7 @@ impl Agent {
                             Some(block) => format!("{note}\n\n{block}"),
                             None => note,
                         };
-                        let note = Message::user(note);
-                        self.store.append(session_id, &note)?;
-                        history.push(note);
+                        self.push_note(session_id, &mut history, Message::user(note))?;
                         *turns = turn + 1;
                         continue;
                     }
@@ -6941,6 +7089,11 @@ impl Agent {
             let mut identical_stop: Option<(String, usize)> = None;
             let mut cycle_stop: Option<(usize, usize, String)> = None;
             let mut poll_stop: Option<(String, usize)> = None;
+            // `#2596`: the stall line belongs to the turn that crossed the threshold, and the stop
+            // to the turn that crossed the second one. Both are read after this batch, so a batch
+            // is never cut in half (`#2165`).
+            let mut stall_warning: Option<Message> = None;
+            let mut stall_stop = false;
             for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate: on record in the guard pass above, and the turn ends
@@ -6978,6 +7131,38 @@ impl Agent {
                     // new question even though its arguments did not change.
                     write_epoch = write_epoch.wrapping_add(1);
                 }
+                // `#2596`: one step, and whether it moved anything. This is the count none of the
+                // guards above keeps: a write is progress and clears it, and every other call is a
+                // step that has not yet produced one. A plan step moved is caught by the revision
+                // read at the top of the next turn, because the store owns the plan and a tool's
+                // own name is not the truth about whether it wrote.
+                if wrote_here {
+                    stalled_steps = 0;
+                    stall_mix.clear();
+                    stall_said = false;
+                } else if may_stall {
+                    stalled_steps += 1;
+                    *stall_mix.entry(name.to_string()).or_insert(0) += 1;
+                    if stalled_steps >= STALL_STOP_STEPS {
+                        // Past the second N, read after the batch: a turn is never cut in half.
+                        stall_stop = true;
+                    } else if !stall_said && stalled_steps >= STALL_STEPS {
+                        // The line, once. It goes into the transcript as an ordinary `user` row —
+                        // the sentence a model can act on — and onto the session's own row as a
+                        // journal line, so a gateway log answers "what was it doing" without the
+                        // transcript.
+                        stall_said = true;
+                        let line = stall_note(stalled_steps, &stall_mix, STALL_STOP_STEPS);
+                        tracing::info!(
+                            session = %session_id,
+                            steps = stalled_steps,
+                            calls = %stall_mix_line(&stall_mix),
+                            "stall: no file write and no plan step moved for this many tool calls"
+                        );
+                        on_event(AgentEvent::Notice(line.clone()));
+                        stall_warning = Some(Message::user(line));
+                    }
+                }
                 // `#2165`: the verdict was decided for the whole batch before the first row was
                 // written, so this loop only applies it. Nothing here can end the run half way
                 // through the turn's results.
@@ -7010,12 +7195,17 @@ impl Agent {
                     is_error: outcome.is_error,
                 });
                 let msg = Message::tool_result_with(&call.id, output, images);
-                self.store.append(session_id, &msg)?;
+                // `#2591`: same rule as the reply above — a window that ends on a tool result has a
+                // real last `seq` only if the one the store allocated rides on the message pushed
+                // into the history.
+                let seq = self.store.append_seq(session_id, &msg)?;
                 // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
                 // shape and carries no `is_error`, so a replayed row used to read the mark off the
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                let mut msg = msg;
+                msg.seq = Some(seq as u64);
                 history.push(msg);
                 // `#1632`: the same call with the same arguments cannot have a different answer, so
                 // a streak of them is either a model that lost track or one that is degenerating.
@@ -7211,16 +7401,29 @@ impl Agent {
             // later claiming a warning the model never read.
             if let Some((note, lap)) = cycle_warning.take() {
                 cycle_warned.insert(lap);
-                self.store.append(session_id, &note)?;
-                history.push(note);
+                self.push_note(session_id, &mut history, note)?;
             } else if let Some(note) = repeat_warning.take() {
                 repeat_warned = true;
-                self.store.append(session_id, &note)?;
-                history.push(note);
+                self.push_note(session_id, &mut history, note)?;
             } else if let Some((note, poll_key)) = poll_warning.take() {
                 poll_warned.insert(poll_key);
-                self.store.append(session_id, &note)?;
-                history.push(note);
+                self.push_note(session_id, &mut history, note)?;
+            }
+            // `#2596`: its own sentence, not a fourth arm of the one-note rule above. This is not a
+            // repeat of anything — it is a run that has moved nothing for a long time, and the
+            // sentence is the one thing said before the stop that follows it.
+            if let Some(note) = stall_warning.take() {
+                self.push_note(session_id, &mut history, note)?;
+            }
+            // `#2596`: the second N. The line was said at the first and the model kept reading, so
+            // the turn ends naming what it was doing — a stop that names only a count is the budget
+            // error this is not.
+            if stall_stop {
+                *turns = turn + 1;
+                return Err(Error::Stopped(stall_stop_sentence(
+                    stalled_steps,
+                    &stall_mix,
+                )));
             }
         }
         *turns = budget;
@@ -10511,6 +10714,179 @@ mod tests {
         );
     }
 
+    /// `#2596`: a run that spends its steps reading says so, and then stops.
+    ///
+    /// Every call here is a different file, so the three loop guards cannot see it: no call repeats,
+    /// no lap returns what the lap before it returned, and no one command is asked at a rate. What
+    /// is missing is the shape the issue found in a live session — 151 requests, 254 `shell` and 129
+    /// `read_file` calls, and not one byte written.
+    #[tokio::test]
+    async fn a_run_that_spends_its_steps_reading_says_so_and_then_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        // Three calls per reply, three files per call, 40 replies: far past the second threshold and
+        // short of the budget, so what ends the run is the stall and nothing else.
+        let mut script = Vec::new();
+        for n in 0..40usize {
+            let calls = (0..3)
+                .map(|k| {
+                    let file = n * 3 + k;
+                    crate::message::ToolCall {
+                        id: format!("read_{file}"),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_file".into(),
+                            arguments: format!(r#"{{"path":"file{file}.txt"}}"#),
+                        },
+                    }
+                })
+                .collect();
+            script.push(Message::assistant_tool_calls(
+                Some("still looking".into()),
+                calls,
+            ));
+        }
+        let p = Scripted::new(script);
+        let a = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 60);
+        let events = Mutex::new(Vec::new());
+        let err = a
+            .run(None, "find the bug", &DenyAll, &|e| {
+                events.lock().unwrap().push(e)
+            })
+            .await
+            .unwrap_err();
+        match &err {
+            Error::Stopped(reason) => {
+                assert!(
+                    reason.contains(
+                        "tool calls in a row without writing a file or moving a plan step"
+                    ),
+                    "{reason}"
+                );
+                assert!(
+                    reason.contains("`read_file` ×"),
+                    "what it was doing: {reason}"
+                );
+                assert!(reason.contains("reading rather than working"), "{reason}");
+            }
+            other => panic!("expected the stall to stop the run, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run's session")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        // The line, once — in the transcript the model reads, before the stop.
+        let lines: Vec<&str> = saved
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .filter_map(|m| m.content.as_deref())
+            .filter(|c| c.contains("without writing a file or moving a plan step"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one sentence, not one per step: {saved:#?}");
+        assert!(
+            lines[0].contains("At 120 calls this run stops"),
+            "the line says how far it may go: {}",
+            lines[0]
+        );
+        // And on the event channel, so a surface that draws notes draws this one.
+        let events = events.into_inner().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Notice(text)
+                    if text.contains("without writing a file or moving a plan step")
+            )),
+            "the stall is said on the run's own channel: {events:#?}"
+        );
+    }
+
+    /// `#2596`: a write, or a plan step that moved, starts the count again.
+    ///
+    /// The same reads spread over three stretches with a write and a plan move between them: more
+    /// than the second threshold in total, never more than the first in one stretch, so the run must
+    /// finish normally and keep no stall line at all.
+    #[tokio::test]
+    async fn a_write_and_a_plan_step_both_start_the_stall_count_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        // Two distinct reads per reply, `from..to` in pairs.
+        fn reads(script: &mut Vec<Message>, from: usize, to: usize) {
+            for n in (from..to).step_by(2) {
+                let calls = (0..2)
+                    .map(|k| crate::message::ToolCall {
+                        id: format!("read_{}", n + k),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_file".into(),
+                            arguments: format!(r#"{{"path":"file{}.txt"}}"#, n + k),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                script.push(Message::assistant_tool_calls(Some("reading".into()), calls));
+            }
+        }
+        let mut script = Vec::new();
+        // 50 reads, a write, 50 reads, a plan move, 50 reads: 150 read-only steps, which is past
+        // the stop threshold — and no stretch of them is long enough to earn a line.
+        reads(&mut script, 0, 50);
+        script.push(tool_call(
+            "edit",
+            "write_file",
+            r#"{"path":"out.txt","content":"v1"}"#,
+        ));
+        reads(&mut script, 100, 150);
+        reads(&mut script, 200, 250);
+        script.push(Message::assistant("done"));
+        let p = Scripted::new(script);
+        let cfg = ToolsConfig {
+            write_file: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let a = agent_cfg(p, dir.path(), 120, cfg);
+        // The plan moves between the second and third stretch, from the run's own tool results: the
+        // plan tool is not what makes a plan move (`#2596` reads the store, not the call's name).
+        let store = a.store().clone();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run = a
+            .run(Some("stall"), "work through it", &DenyAll, &|e| {
+                if matches!(e, AgentEvent::ToolResult { .. }) {
+                    let n = steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n == 100 {
+                        store
+                            .set_plan(
+                                "stall",
+                                &[crate::plans::Item::new(
+                                    "1",
+                                    "finish the job",
+                                    crate::plans::Status::InProgress,
+                                )],
+                            )
+                            .unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("neither stretch is long enough to stall the run");
+        assert_eq!(run.reply, "done");
+        assert!(
+            a.store().plan("stall").unwrap().is_some(),
+            "the plan move the test made actually landed"
+        );
+        let saved = a.store().load(&run.session_id).unwrap();
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("without writing a file or moving a plan step"))),
+            "a run that edited and moved a plan step was not stalling: {saved:#?}"
+        );
+    }
+
     /// `#2106`: the cycle warning belongs to one cycle, not to the run. A single flag let the
     /// first frozen pair keep the sentence from ever being sent for the *next* one, and
     /// `cycle_stop` then ended that run "after a warning" that had never been written.
@@ -12651,6 +13027,7 @@ mod tests {
                 covered_to: Some(3),
                 generated_at_ms: 7,
                 judgement: None,
+                judgement_note: None,
                 plan_revision: None,
             }),
         };
@@ -12691,6 +13068,80 @@ mod tests {
         );
     }
 
+    /// `#2591`: a window whose last message was appended by this same run is recorded with the
+    /// store's own numbers.
+    ///
+    /// This is the shape the live session had — one ask and then a hundred turns inside it — so the
+    /// dropped middle is made of messages *this run* appended. Pushed without the `seq` the store
+    /// allocated, `span_of` answered `(None, None)` for exactly that window, `Handoff::covers`
+    /// therefore never matched, and every request compiled and stored a fresh handoff.
+    #[tokio::test]
+    async fn a_window_this_run_appended_is_recorded_with_the_stores_own_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // Big files and a big ask: with one user message the budget cuts at steps (`#2582`), which
+        // is what puts this run's own messages in the middle. One file per read, so the streak
+        // guard has nothing to fire on and the stall guard is not what ends this run.
+        for n in 0..8usize {
+            std::fs::write(ws.join(format!("n{n}.txt")), "z".repeat(4000)).unwrap();
+        }
+        let mut script = Vec::new();
+        for n in 0..8usize {
+            script.push(tool_call(
+                &format!("c{n}"),
+                "read_file",
+                &format!(r#"{{"path":"n{n}.txt"}}"#),
+            ));
+        }
+        script.push(Message::assistant("done"));
+        let p = Scripted::new(script);
+        let a = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 12);
+        let specs = serde_json::to_string(&a.tools.specs()).unwrap();
+        // Room for the ask and for one read result at the tail, and no more: every request past the
+        // third has to leave something out.
+        let a = a.with_context_budget(
+            crate::context::estimate_text_tokens(&specs) + 8 + 1000 + 1200 + 300,
+        );
+        let events = Mutex::new(Vec::new());
+        let run = a
+            .run(
+                None,
+                &format!("read it and tell me what it says: {}", "y".repeat(4000)),
+                &DenyAll,
+                &|e| events.lock().unwrap().push(e),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.reply, "done");
+
+        let stored = a
+            .store()
+            .memory(&run.session_id)
+            .unwrap()
+            .expect("a compaction happened and its handoff was stored");
+        let h = stored.handoff.expect("with a document");
+        assert!(
+            h.covered_from.is_some() && h.covered_to.is_some(),
+            "the window has numbers, not `null`s: from={:?} to={:?}",
+            h.covered_from,
+            h.covered_to
+        );
+        // And they name a real row: the end of the dropped window is a message this run appended,
+        // which is what the store's numbering is for.
+        let transcript = a.store().load(&run.session_id).unwrap();
+        let end = h.covered_to.unwrap();
+        let at = transcript
+            .iter()
+            .find(|m| m.seq == Some(end))
+            .expect("a row carries the seq the record names");
+        assert_ne!(
+            at.role,
+            Role::User,
+            "the window ended on a row this run appended (a reply or its tool result): {at:?}"
+        );
+    }
+
     /// A record this build cannot use is not a fact worth defending: it is replaced by a fresh
     /// compile, and the run says it saved. Three shapes of "cannot use": nothing in it, a schema
     /// from the future, and counts that describe a transcript this long session never had.
@@ -12712,6 +13163,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    judgement_note: None,
                     plan_revision: None,
                 }),
             },
@@ -12726,6 +13178,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    judgement_note: None,
                     plan_revision: None,
                 }),
             },
@@ -13017,6 +13470,92 @@ mod tests {
                 .iter()
                 .all(|j| *j == JudgementStatus::Off),
             "{:?}",
+            judgements(&events)
+        );
+    }
+
+    /// `#2593`: a rejected answer's sentence reaches the stored record, not only the event.
+    ///
+    /// The pass is paid for on every compaction, and the answer was thrown away with nothing left
+    /// behind that said so — `judgement: null` was both "the model was asked and refused" and "the
+    /// pass was never on". Now the validator's own sentence is in the record.
+    #[tokio::test]
+    async fn a_rejected_judgement_keeps_its_sentence_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        let aux = Arc::new(Recorder {
+            reply: Message::assistant("- `/etc/kubernetes/admin.conf` was rewritten to settle it"),
+            seen: Mutex::default(),
+        });
+        let (a, events) = run_growing_judged(p, dir.path(), aux).await;
+        let h = a
+            .store()
+            .memory("s")
+            .unwrap()
+            .expect("a record was stored")
+            .handoff
+            .expect("with a document");
+        assert_eq!(
+            h.judgement, None,
+            "an ungrounded answer is still not stored as if it had been used"
+        );
+        let why = h
+            .judgement_note
+            .expect("the reason is kept, not only broadcast");
+        assert!(why.contains("does not contain"), "{why}");
+        assert!(
+            matches!(
+                judgements(&events).last(),
+                Some(JudgementStatus::Rejected(_))
+            ),
+            "the event and the record agree: {:?}",
+            judgements(&events)
+        );
+    }
+
+    /// `#2593`: a call that never answered keeps the provider's own words in the record — the
+    /// failure the live session paid 13 s a turn for and could not see anywhere afterwards.
+    #[tokio::test]
+    async fn a_judgement_call_that_failed_keeps_the_provider_error_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        // One range per request, so the last record is the last range's: every answer is the same
+        // failure, which is what a judge route that is down looks like.
+        let aux = Rulings::new(vec![
+            Err(Error::Provider("the local judge is down".into())),
+            Err(Error::Provider("the local judge is down".into())),
+            Err(Error::Provider("the local judge is down".into())),
+        ]);
+        let (a, events) = run_growing_judged(p, dir.path(), aux).await;
+        let h = a
+            .store()
+            .memory("s")
+            .unwrap()
+            .expect("a record was stored")
+            .handoff
+            .expect("with a document");
+        assert_eq!(h.judgement, None);
+        let why = h.judgement_note.expect("the failure is kept");
+        assert!(why.contains("the local judge is down"), "{why}");
+        assert!(
+            why.starts_with("the judgement call"),
+            "and it reads as a failed call, not a refused answer: {why}"
+        );
+        assert!(
+            matches!(judgements(&events).last(), Some(JudgementStatus::Failed(_))),
+            "the event and the record agree: {:?}",
             judgements(&events)
         );
     }

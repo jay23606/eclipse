@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.16`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.17`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -389,6 +389,17 @@ The three notes are the same mechanism as the streak's (a `Message::user` append
 result of the turn, `#1685`) and only one is written per turn — the cycle's, then the streak's, then
 the poll's — because a transcript carrying three sentences about one lap is noise, and the cycle is
 the sharpest description of what the model just did.
+
+**A run that only reads is not repeating a call, and it earns its own line (`#2596`).** Every reply,
+tool result and run-authored note pushed into the live `history` is stamped with the `seq` the store
+allocated (`append_seq`), so `span_of` can report the window a drop covers (`#2591`). Separately, a
+tool call that writes no file and moves no plan step increments a stall counter: at `STALL_STEPS`
+(60) the run appends one user note, emits a `Notice` event and logs a `stall:` line naming the mix
+of calls; at `STALL_STOP_STEPS` (120) it stops with a sentence naming what it was doing. A
+successful `write_file` or `patch`, or a changed plan revision, resets the counter, and a run whose
+registry holds no write tool and no plan step is exempt. `compact::result_from` reads a shell
+result's own first line (`exit code: N`) before any text heuristic, so stdout quoting `error:` no
+longer marks a successful call as failed (`#2595`).
 
 **Every stop names a warning the model was actually sent (`#2168`).** The sentence is stored — and
 marked told — at the end of the turn that earned it, and only the note that won the one-note rule is
@@ -2368,7 +2379,9 @@ while the budget is `ceil(chars / 4)`, and tool output tokenizes nearer 3.0–3.
 so a live session put a 0.85 rail at 103% of a real 327,680-token window — which is why the default
 is 0.70 (`#2164`). A rail pinned at the window is still honoured, but no surface draws it as a
 tripwire — the read-out names it at 100% of the window, and `doctor` warns when a stated window
-leaves the rail less than a tenth free.
+leaves the rail less than a tenth free, and reports a rail that cannot fire before the provider
+refuses the request: `compact_at × window` past 0.8 of the window, or a route's
+`context_budget_tokens` at or above its own window (`#2594`).
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
@@ -2384,8 +2397,12 @@ leaves the rail less than a tenth free.
   first user message is the head under the same reserve rule, and the newest steps are the tail
   (still bounded by `protect_last_n` and `tail_budget_tokens`). A call is never separated from its
   result, and the step cut reports its dropped steps in `Trimmed.turns`. `plan_forced` uses the same
-  cut, so `/compress` shrinks a one-turn history; fewer than two steps still plans nothing. Two or
-  more user turns keep the turn-boundary cut unchanged.
+  cut, so `/compress` shrinks a one-turn history; fewer than two steps still plans nothing. With
+  two or more user turns a newest turn that alone overruns the tail budget (or the rail) is cut
+  inside itself by the same step rule (`#2592`): the older turns keep the turn-boundary cut, the
+  newest turn contributes its newest fitting steps as the tail, and the head stays the first turn.
+  A one-step newest turn, or one whose newest step alone overruns the tail, is left whole. The
+  assembled request thus never starts on a tool result, in both the budget plan and the forced one.
 - **Reactive overflow recovery (`#2582`).** A provider refusal of HTTP 400 or 422 whose body says the
   request exceeds the window (`context::is_context_overflow`: `context_length_exceeded`, `maximum
   context length`, `prompt is too long`, `input is too long`, `exceeds the context window`, …) is
@@ -2445,7 +2462,12 @@ leaves the rail less than a tenth free.
   `compact::compile_digest(dropped, Limits::default(), JUDGEMENT_DIGEST_CHARS = 7000)` — the
   same deterministic extraction the body is made from, never the transcript — redacts it
   (`redact::redact`, so the pass cannot launder a key out of an old tool result), and makes
-  **one** `ChatProvider::chat` call on the auxiliary route under `judge_timeout_secs` (20).
+  **one** `ChatProvider::chat` call on the `[provider] judge` route (else `provider.aux`, else the
+  primary provider) under `judge_timeout_secs` (45; `handoff_chars` defaults to 12 000 — both moved
+  in `#2594` so a local thinking judge has room to answer and the section has room to fit).
+  `Handoff::judgement_note` records why a handoff carries no section (timeout, provider error, the
+  validator's sentence, no room), and the same sentence is on the `compaction:` journal line
+  (`#2593`).
   `compact::clean_judgement(reply, digest)` owns every judgement about the answer: bullets
   only (`- ` prefix, headings and preambles dropped, ANSI and `…` reasoning stripped), 8
   bullets × 300 chars after `elide`, exact-duplicate collapse, a per-bullet 5-word shingle

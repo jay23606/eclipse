@@ -905,16 +905,18 @@ fn result_from(text: &str, limits: &Limits) -> Outcome {
         };
     }
 
-    let exit_code = exit_code_in(&text);
-    let failed = match exit_code {
-        Some(code) => code != 0,
+    // `#2595`: a `shell` result states its own outcome on its first line, so text may not overrule
+    // it. Only a result that says nothing about how it ended is read for failure words.
+    let stated = stated_exit(&text).or_else(|| exit_code_in(&text).map(|code| code.to_string()));
+    let failed = match &stated {
+        Some(token) => token.as_str() != "0",
         None => has_error_text(&sample),
     };
     if failed {
         Outcome {
             ok: false,
-            status: match exit_code {
-                Some(code) => format!("ERROR exit {code}"),
+            status: match &stated {
+                Some(token) => format!("ERROR exit {token}"),
                 None => "ERROR".into(),
             },
             excerpt: clean(&sample, limits.error_chars),
@@ -924,8 +926,8 @@ fn result_from(text: &str, limits: &Limits) -> Outcome {
     } else {
         Outcome {
             ok: true,
-            status: match exit_code {
-                Some(code) => format!("exit {code}"),
+            status: match &stated {
+                Some(token) => format!("exit {token}"),
                 None => "ok".into(),
             },
             excerpt: clean(&text, limits.result_chars),
@@ -1004,6 +1006,19 @@ fn scan(text: &str) -> String {
     let head = floor_boundary(text, SCAN_HEAD);
     let tail = ceil_boundary(text, text.len() - SCAN_TAIL);
     format!("{}\n{}", &text[..head], &text[tail..])
+}
+
+/// `#2595`: the status a `shell` result states for itself — `exit code: N` on its first line, or
+/// `exit code: signal` for a command a signal killed. `tools.rs` writes that line and reads it back
+/// with `exit_code_of`; the handoff has to read the same line, or a result that merely quotes
+/// `error:` in its stdout becomes a verdict about the call.
+fn stated_exit(text: &str) -> Option<String> {
+    let line = text.trim_start().lines().next()?.trim();
+    let rest = line.strip_prefix("exit code:")?.trim();
+    if rest == "signal" || (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())) {
+        return Some(rest.to_string());
+    }
+    None
 }
 
 /// The last `"exit_code": N` in the tail, if any.

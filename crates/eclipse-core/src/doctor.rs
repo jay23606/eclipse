@@ -586,7 +586,7 @@ fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     );
 }
 
-/// A compaction rail with no headroom (`#1304`).
+/// A compaction rail with no headroom (`#1304`), and one that cannot fire at all (`#2594`).
 ///
 /// `provider.context_budget_tokens` is honoured by the loop whatever it says, but the headroom the
 /// default `compact_at` leaves is what absorbs the estimator's error: the budget is
@@ -595,15 +595,23 @@ fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// characters-per-token calibration allowed (`#2164`). A rail at the window has nothing to absorb
 /// it with, and no surface could say so before this check — the bar simply had no tripwire on it.
 ///
+/// `#2594`: with no route rail, `context.compact_at` *is* the rail, so the same arithmetic applies
+/// to the share it takes. A share above [`CONTEXT_RAIL_MAX_SHARE`] puts the compaction point past
+/// the estimator's error, and the provider's refusal arrives before any compaction does — the
+/// session pays for an error instead of a handoff.
+///
 /// Only a **stated** window can be compared: `check` does no network call, so an install that lets
 /// the endpoint advertise the window is judged by the runtime's read-out instead (`eclipse context
-/// show` names both numbers there). Quiet at or below nine tenths of the window.
+/// show` names both numbers there). Quiet at or below nine tenths of the window, and at or below
+/// the shipped `compact_at` share.
 fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
+    check_route_rails(cfg, found);
     let rail = cfg.provider.context_budget_tokens;
+    let window = cfg.stated_window().unwrap_or(0);
     if rail == 0 {
+        check_compact_share(cfg, window, found);
         return;
     }
-    let window = cfg.stated_window().unwrap_or(0);
     if window == 0 {
         found.push(Finding::new(
             Level::Note,
@@ -618,7 +626,9 @@ fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
     let share = rail as f64 / window as f64;
     if share >= 0.9 {
         let head = if rail >= window {
-            "the rail is the whole window".to_string()
+            "the rail is the whole window, so it can never fire before the provider refuses the \
+             request"
+                .to_string()
         } else {
             format!(
                 "the rail leaves {:.0}% of the window free",
@@ -643,6 +653,80 @@ fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
             )),
         );
     }
+}
+
+/// `#2594`: a `[[provider.route]]` carries its own rail and its own stated window, and the
+/// `[provider]` keys say nothing about it — so a route set to its whole window is a rail that
+/// cannot fire, on that route only. The live example was a `pc1` route stating 327,680 tokens for
+/// a 327,680 window: `context.compact_at` never got a say, and the provider's refusal came first.
+///
+/// Only a route that states both can be compared; one that states neither is judged by the
+/// runtime's read-out, exactly as `[provider]` is.
+fn check_route_rails(cfg: &Config, found: &mut Vec<Finding>) {
+    let shipped = crate::config::ContextPolicyConfig::default().compact_at;
+    for route in &cfg.provider.route {
+        let rail = route.config.context_budget_tokens;
+        let window = route.config.window_tokens;
+        if rail == 0 || window == 0 || rail < window {
+            continue;
+        }
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "context",
+                format!(
+                    "route `{}` states `context_budget_tokens = {rail}` against its own window of \
+                     {window}: the rail is the whole window, so the provider refuses the request \
+                     before anything is compacted and `context.compact_at` cannot fire on this \
+                     route at all",
+                    route.name
+                ),
+            )
+            .fix(format!(
+                "lower this route's `context_budget_tokens` to about {} ({shipped} of its \
+                 window), or drop it and let `context.compact_at` take a share",
+                (window as f64 * shipped) as usize
+            )),
+        );
+    }
+}
+
+/// `#2594`: the share of a window above which a `context.compact_at` rail places compaction too
+/// late to leave the estimator any room — the point at which the provider's refusal, not the
+/// handoff, is the first thing that happens to an over-long request.
+///
+/// Not a rule of taste: `ceil(chars / 4)` under-counts a prompt full of tool output by about a
+/// quarter (`#2164`), so a rail at 0.8 of the window *in the estimate* sits at roughly the whole
+/// window in the provider's own count — the compaction point and the refusal are the same place.
+const CONTEXT_RAIL_MAX_SHARE: f64 = 0.8;
+
+/// The `compact_at` half of [`check_context_rail`]: with no route rail stated, the share *is* the
+/// rail, and a share near the whole window is a rail that cannot fire in time.
+fn check_compact_share(cfg: &Config, window: usize, found: &mut Vec<Finding>) {
+    let share = cfg.context.compact_at;
+    if window == 0 || share.is_nan() || share <= CONTEXT_RAIL_MAX_SHARE {
+        // `compact_at <= 0` is compaction off, which is a decision, not a broken rail.
+        return;
+    }
+    let rail = (window as f64 * share) as usize;
+    let shipped = crate::config::ContextPolicyConfig::default().compact_at;
+    found.push(
+        Finding::new(
+            Level::Warn,
+            "context",
+            format!(
+                "`context.compact_at = {share}` of a {window}-token window compacts at {rail} \
+                 tokens — {:.0}% of the window, and `chars / 4` under-counts tool output by about \
+                 a quarter, so the provider can refuse the request before this rail fires. A \
+                 session then pays for an error instead of a handoff",
+                share * 100.0
+            ),
+        )
+        .fix(format!(
+            "lower `context.compact_at` to {shipped} (the shipped share), or state a \
+             `provider.context_budget_tokens` rail that leaves the headroom"
+        )),
+    );
 }
 
 /// The external memory bank's last run, read from this machine's own state (`#802`).
@@ -2818,6 +2902,97 @@ mod tests {
             found[0].level
         );
     }
+
+    /// `#2594`: with no route rail the share *is* the rail, and a share near the whole window
+    /// compacts after the provider has already refused the request. The shipped 0.70 is quiet —
+    /// a warning on a working default would be noise — and a share at or below 0.8 stays quiet
+    /// with it.
+    #[test]
+    fn a_compact_share_that_cannot_fire_before_the_refusal_is_reported() {
+        let mut cfg = crate::config::Config::default();
+        cfg.context.window_tokens = 327_680;
+        cfg.provider.context_budget_tokens = 0;
+
+        // The shipped share: quiet.
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert!(
+            found.is_empty(),
+            "the shipped 0.70 is a working rail: {found:?}"
+        );
+
+        // A share inside the estimator's error of the window: quiet.
+        cfg.context.compact_at = CONTEXT_RAIL_MAX_SHARE;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+
+        // Past it: a warning, by both numbers, with the shipped share in the fix.
+        cfg.context.compact_at = 0.9;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(found[0].level, Level::Warn),
+            "{:?}",
+            found[0].level
+        );
+        let said = &found[0].detail;
+        assert!(said.contains("327680"), "{said}");
+        assert!(said.contains("294912"), "the rail in tokens: {said}");
+        assert!(said.contains("90%"), "{said}");
+        assert!(
+            said.contains("before this rail fires"),
+            "the finding names a rail that cannot fire: {said}"
+        );
+        assert!(
+            found[0].fix.as_deref().unwrap_or_default().contains("0.7"),
+            "{:?}",
+            found[0].fix
+        );
+
+        // A stated route rail beats the share outright, so the share is not what is reported.
+        cfg.provider.context_budget_tokens = 229_376;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert!(found.is_empty(), "the route rail is the rail: {found:?}");
+    }
+
+    /// `#2594`: a named route carries its own rail and its own stated window, and the live shape
+    /// was a `pc1` route stating 327,680 for a 327,680 window — `context.compact_at` never got a
+    /// say, so the provider's refusal was the first thing that happened to a long request.
+    #[test]
+    fn a_route_rail_at_its_own_window_is_reported() {
+        let route = |rail: usize| {
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"pc1\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+                 model = \"m\"\nwindow_tokens = 327680\ncontext_budget_tokens = {rail}\n"
+            )
+        };
+        let cfg = crate::config::Config::from_toml_str(&route(327_680)).unwrap();
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].detail.contains("`pc1`"), "{}", found[0].detail);
+        assert!(found[0].detail.contains("327680"), "{}", found[0].detail);
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("229376"),
+            "the fix names 0.70 of the route's own window: {:?}",
+            found[0].fix
+        );
+
+        // The shipped share of the route's own window: quiet.
+        let roomy = crate::config::Config::from_toml_str(&route(229_376)).unwrap();
+        let mut found = Vec::new();
+        check_context_rail(&roomy, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
     use super::*;
 
     fn env_of(home: &std::path::Path) -> impl Fn(&str) -> Option<String> {

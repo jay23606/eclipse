@@ -6,6 +6,66 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.17] — 2026-12-26
+
+A compaction and release-hygiene release: a stored handoff is reused instead of recompiled on every
+turn and says why its judgement section is missing, an oversized newest turn is cut at steps even
+when older turns exist, the shipped compaction defaults are a configuration that works, and a shell
+result's own exit code decides what lands under `## Blocked`; a run that only reads reports a stall
+and then stops, the dashboard draws one scrollbar everywhere, and the stray `.pr-body.md` is gone —
+the config shape does not move, and this build ships **35**.
+
+### A stored handoff is reused, and a missing judgement section says why (`#2591`, `#2593`)
+
+Every reply, tool result and run-authored note pushed into the live history now carries the `seq`
+the store allocated (`append_seq`), so `span_of` reports a real `covered_from`/`covered_to` and
+`Handoff::covers` matches a repeated drop range: a session that compacts twice over the same range
+writes one handoff and pays one judgement call instead of one of each per model turn. When the
+judgement pass leaves no section, the record now keeps the reason (`Handoff::judgement_note`: a
+timeout, a provider error, the validator's sentence, or no room for the section) and the same
+sentence goes on the `compaction:` journal line; `eclipse context show` names the `[provider] judge`
+route the pass actually uses rather than `provider.aux`.
+
+### An oversized newest turn is cut at steps with older turns present (`#2592`)
+
+`plan` only cut at steps when a session had a single user message, so a second message — a steer or
+any later turn — put an oversized newest turn back on turn granularity and kept it whole, letting
+the request grow past the rail. A newest turn larger than the tail budget (or the rail) is now cut
+inside itself by the same `step_units` rule, keeping each tool call beside its result, in both the
+budget plan and the forced plan (`/compress`, overflow recovery).
+
+### Working compaction defaults and a rail check in `doctor` (`#2594`)
+
+`ContextPolicyConfig::default()` now carries `judge_timeout_secs = 45` (a local thinking judge
+answered in ~14 s off and not inside 45 s on) and `handoff_chars = 12_000` (a 574-message drop
+already projected to ~5 750 characters before the judgement section); the schema-generated starter
+shows both. `eclipse doctor` reports a rail that cannot fire before the provider refuses the
+request — `compact_at × window` past 0.8 of the window, or a route's `context_budget_tokens` at or
+above its own window — and `eclipse context show` prints the handoff budget beside the rail.
+
+### A shell result's exit code decides its `## Blocked` entry (`#2595`)
+
+`compact::result_from` read only a JSON `exit_code` from the tail, so a `shell` result's own first
+line (`exit code: N`) was ignored and `has_error_text` scanned its stdout: three successful `sed`
+and `grep` reads quoting `error:` were listed as blocked. The stated exit status is read first and
+decides the verdict; the text heuristic remains only for results that state no status.
+
+### A run that only reads says so and stops (`#2596`)
+
+The repetition guard never fired when every call was different. Sixty tool calls in a row that
+write no file and move no plan step now earn one transcript note, a `Notice` event and a `stall:`
+journal line naming the mix of calls; at a hundred and twenty the turn stops with a sentence naming
+what it was doing. A successful `write_file` or `patch`, or a moved plan revision, resets the
+counter, and a run whose tool set has no write tool or plan step is exempt.
+
+### One scrollbar for every container, and no stray `.pr-body.md` (`#2597`, `#2598`)
+
+The themed scrollbar lived on `#sessions` alone, so the transcript, plan box, code previews,
+popovers and panes drew the engine default. One shared selector list now applies the same 8 px
+rounded thumb, transparent track and no arrow buttons to every scroll container in both engines.
+The `.pr-body.md` that the 0.38.11 release commit carried into the repository root is deleted and
+ignored, and `docs/TODO.md`'s release steps say to write a PR body outside the tree.
+
 ## [0.38.16] — 2026-12-26
 
 A one-fix release: a clip a turn hands over is capped on both axes and centred in the dashboard's
