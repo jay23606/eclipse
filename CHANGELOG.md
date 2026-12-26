@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.18] — 2026-12-26
+
+A delivery release: a file a reply hands over on its `MEDIA:` line is served wherever its lane wrote it — a rendered clip under the render root streams and downloads in the dashboard and the Android app instead of drawing a card nothing can play — and the download route's 64 MiB refusal names the streaming route, which the Android app now fetches a delivered clip from; the config shape does not move, and this build ships **35**.
+
+### A file a reply handed over is servable wherever its lane wrote it (`#2602`)
+
+The read roots are four fixed directories (the workspace, the attachments store, the memory
+directory, the Telegram lane inbox) and the dashboard's fs read routes refuse everything else, while
+render lanes write where their skills say to write — so a `MEDIA:` line naming a rendered clip was a
+card the dashboard and the Android app could not play, though the Telegram lane delivered it. The
+session store now records every path its stored replies delivered (`<sessions>/delivered.txt` beside
+`sessions.db`), and `resolve` accepts a recorded path when `confine_read` refuses it: the marker is
+the permission for that one file, not a fifth read root. The secret-file and hidden-root refusals
+still run on it, the write routes stay on the workspace, and a sibling nobody delivered is still
+refused.
+
+### The download cap names the streaming route, and the phone streams (`#2603`)
+
+`GET /api/fs/download` reads the file into memory under a 64 MiB cap, so its refusal now names
+`/api/fs/stream`, which serves any size in 8 MiB `Range` chunks. The Android app's delivered-clip
+fetch moved to that route — one `Range` request per chunk into `.part`, renamed at the end, with the
+declared total still the contract.
+
 ## [0.38.17] — 2026-12-26
 
 A compaction and release-hygiene release: a stored handoff is reused instead of recompiled on every
