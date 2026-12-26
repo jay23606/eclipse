@@ -384,12 +384,20 @@ pub async fn gate(
                         && !held.exists()
                         && verify::recipe_project(&found.1.path).is_some_and(|dir| {
                             let dir = normalise(&dir);
-                            let held_dir = budget
-                                .held_project
-                                .as_deref()
-                                .map(normalise)
-                                .unwrap_or_else(|| normalise(&held_root(held, &dir)));
-                            held_dir.starts_with(&dir)
+                            // `#2657`: with the project recorded on the budget the comparison is
+                            // `starts_with` alone — `held_dir == dir` is exactly the case the fix
+                            // is about (this project's own recipe, deleted, with a stale copy
+                            // behind it). Without a recorded project the old derivation stands and
+                            // so does its `!=`: `held_root` falls back to the project that just
+                            // answered, and without the `!=` every fresh recipe in another project
+                            // reads as this run's deleted exam (`#2132`).
+                            match budget.held_project.as_deref().map(normalise) {
+                                Some(recorded) => recorded.starts_with(&dir),
+                                None => {
+                                    let held_dir = normalise(&held_root(held, &dir));
+                                    held_dir != dir && held_dir.starts_with(&dir)
+                                }
+                            }
                         })
                 })
             {
