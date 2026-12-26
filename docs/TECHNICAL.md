@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.17`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.18`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -115,7 +115,7 @@ never learns exists.
 | `panel` | `#723`, `#1166`: the region above the composer as one stack of five sections — the plan, the background runs, the flare runs, the words typed while it works, the children it delegated — in the one order every surface draws them. |
 | `paste` | Big pastes: the text is held aside and the line carries a chip (`[Pasted #1: 12 line(s), 4210 chars]`), put back in on submit. The model never sees a chip. |
 | `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. |
-| `deliver` | `MEDIA:` delivery: `MEDIA:/absolute/path` alone on its line is the marker every surface that can draw a file looks for, and the extension list decides what may be handed over at all. |
+| `deliver` | `MEDIA:` delivery: `MEDIA:/absolute/path` alone on its line is the marker every surface that can draw a file looks for, and the extension list decides what may be handed over at all. `#2602`: the store records every path a stored reply delivered in `<sessions>/delivered.txt` beside `sessions.db`, and the dashboard's read routes serve those paths in addition to the four read roots — the marker is the permission for that one file, never a fifth root, and the write routes stay on the workspace. |
 | `vision` | `#346`: what a turn does with a picture — `native` (the turn's own model, refused before the turn starts when it cannot see), `text` (a describe route) and `auto` — and the cloud gate the describe route keeps. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `ask` by default (prompting on tainted writes). |
 | `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, `flare_registry` / `flare_write_registry`, and `describe_children` for the readout. |

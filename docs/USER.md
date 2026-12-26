@@ -7341,12 +7341,16 @@ the top of this file).
   outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
   is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
   (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
-  and a download at 64 MiB; a binary file says so rather than showing you mojibake. A request may
+  and a download at 64 MiB — past that the refusal names the streaming route, which plays a clip
+  of any size in 8 MiB chunks; a binary file says so rather than showing you mojibake. A request may
   also name a file under the attachments store, the memory directory or a lane's inbox, by its
   absolute path — the same list of read roots the file tools use, so the picture a turn was handed,
   or the `MEMORY.md` the agent just edited, can be previewed and downloaded here rather than being a
   path nothing could open. Those roots are read-only: nothing on this page writes, and `.env` inside
-  a store is still a secret.
+  a store is still a secret. A file a reply handed over on its `MEDIA:` line is served the same way
+  wherever its lane wrote it — a rendered clip under the render root streams and downloads here
+  instead of drawing a card nothing can play — and that file alone: a neighbour in the same
+  directory nobody delivered is still refused, and the delivered path stays read-only.
 - The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
   as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
   italic, links, and fenced code blocks with the language in a header row, a **copy** button,

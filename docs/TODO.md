@@ -17,15 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.17**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). A compaction and release-hygiene release
-  on top of 0.38.16: a stored handoff is reused across turns and records why a judgement section
-  is missing (`#2591`, `#2593`), an oversized newest turn is cut at steps with two or more user
-  messages (`#2592`), the shipped compaction defaults are 45 s / 12 000 chars with `doctor`
-  reporting a rail that cannot fire (`#2594`), a shell result's own exit code decides its
-  Blocked entry (`#2595`), a run that only reads reports a stall and then stops (`#2596`), and the
-  dashboard draws one scrollbar everywhere while the stray `.pr-body.md` is gone (`#2597`, `#2598`).
-  The config shape does not move: **35**.
+- **0.38.18**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A delivery release on top of 0.38.17: a
+  file a reply handed over on its `MEDIA:` line is served wherever its lane wrote it — the store
+  records the delivered paths and the dashboard's read routes accept them (`#2602`) — and the
+  download route's 64 MiB refusal names the streaming route the Android app now fetches a delivered
+  clip from (`#2603`). The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -72,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.18** | A file a reply handed over on its `MEDIA:` line is servable wherever its lane wrote it: the store records the delivered paths beside `sessions.db` and the dashboard's fs read routes accept them, so a rendered clip streams and downloads instead of drawing a dead card (`#2602`); the download route's 64 MiB refusal names `/api/fs/stream`, which the Android app now fetches a delivered clip from in `Range` chunks (`#2603`) |
 | **0.38.17** | Compaction repairs: a stored handoff is reused by its recorded `seq` range and keeps the reason a judgement section is missing (`#2591`, `#2593`); a multi-turn session cuts an oversized newest turn at steps (`#2592`); defaults move to 45 s / 12 000 chars and `doctor` reports a rail that cannot fire (`#2594`); shell exit code decides `## Blocked` (`#2595`); a read-only run gets a stall line and stops at 120 calls (`#2596`); one scrollbar everywhere and the stray `.pr-body.md` removed (`#2597`, `#2598`) |
 | **0.38.16** | A delivered clip in the dashboard is capped on both axes and centred in a slot of its own: `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, so a portrait render no longer fills the column and pushes the transcript off the page (`#2586`) |
 | **0.38.15** | One-prompt sessions compact at step boundaries and `/compress` shrinks them; a provider context-overflow refusal is re-planned once and retried (or ends with the cause, estimate and next move), a quoted limit lowers the planning window, and `provider.max_tokens` is reserved before `compact_at` takes its share (`#2582`) |
@@ -119,14 +117,14 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.17 is released**: a stored handoff is reused across turns and records why a judgement section
-is missing, an oversized newest turn is cut at steps even with older user messages, the shipped
-compaction defaults are 45 s / 12 000 chars with `doctor` naming a rail that cannot fire, `## Blocked`
-trusts the shell's own exit code, a read-only run says it is stalled and stops at 120 calls, and the
-dashboard has one scrollbar style — config shape unchanged at **35**.
+**0.38.18 is released**: a file a reply handed over on its `MEDIA:` line is served wherever its lane
+wrote it — the store records the delivered paths and the dashboard's read routes accept them — and
+the download route's 64 MiB refusal names the streaming route the Android app now fetches a delivered
+clip from — config shape unchanged at **35**.
 
-**0.38.16** was the dashboard clip fix (`#2586`), **0.38.15** the one-prompt compaction fix (`#2582`),
-and **0.38.14** the model-pill fix for fallback hops (`#2425`).
+**0.38.17** was the compaction and release-hygiene release (`#2591`–`#2598`), **0.38.16** the
+dashboard clip fix (`#2586`), **0.38.15** the one-prompt compaction fix (`#2582`), and **0.38.14** the
+model-pill fix for fallback hops (`#2425`).
 
 0.38.13 remains the dashboard's design release: the dashboard wears one material from the rail to the composer — the
 session rail redrawn (glass header, one accented `New session`, `⌘N` and `/` as real keys, an
