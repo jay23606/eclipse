@@ -6,8 +6,9 @@
 //! waits for a diagnostic nobody publishes.
 //!
 //! Every test that needs an interpreter says so and returns when there is no `python3`: skipped
-//! tests print `skipped:` to stderr, so a green run with no interpreter in it is distinguishable
-//! from a green run that exercised the client.
+//! tests print `skipped:` to stderr — but libtest captures that output for a passing test, so a
+//! green run with no interpreter in it is only distinguishable with `--nocapture` (`#2672`).
+//! CI has `python3`, so the tests really run there.
 
 use eclipse_core::lsp::registry::{project_root, Registry};
 use eclipse_core::lsp::{Client, Failure, LspConfig, Routed, ServerSpec, WaitMode};
@@ -29,15 +30,15 @@ fn python() -> Option<PathBuf> {
 }
 
 fn skipped(test: &str) {
-    // `#2672`: `eprintln!` from a passing test is captured by libtest, so the notice a green run
-    // was supposed to show never appeared. A test with no prerequisite to run on fails now,
-    // unless the opt-out is set — a green suite means the client was exercised.
-    assert!(
-        std::env::var_os("ECLIPSE_ALLOW_SKIP").is_some(),
-        "{test} needs python3, which is not on PATH — it ran nothing. Set ECLIPSE_ALLOW_SKIP=1 \
-         to accept a skipped run"
+    // `#2672`: libtest captures a passing test's output, so the `eprintln!` this used to be said
+    // nothing and a green run was indistinguishable from one that ran nothing. The notice goes to
+    // stdout, read with `--nocapture` — the second variant the issue offers, chosen over a panic
+    // because a box with no `python3` genuinely cannot run these and the gate must not go red for
+    // that (CI has it, and runs them).
+    println!(
+        "skipped: {test} — no python3 on PATH, so no fake language server can be started; \
+         run with `--nocapture` to see this line"
     );
-    eprintln!("skipped: {test} — no python3 on PATH, so no fake language server can be started");
 }
 
 /// A server spec that runs the fake with `mode`, and writes its trace to `trace`.
