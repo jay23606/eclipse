@@ -6,6 +6,64 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.19] — 2026-12-26
+
+A repair release in three parts: `context show -s` now says what fills the window rather than only
+how full it is, `shell_allowlist` refuses to load when it names an interpreter, and a route that
+failed stays benched across runs instead of every run re-paying its connect timeout. The config shape goes to **36** — `provider.soft_trip_after` and `provider.cooldown_secs` are new.
+
+### `context show -s` names the parts that fill the window (`#2610`)
+
+The readout said *how full* the window is and nothing about *what fills it*, so a person with a
+full window guessed "compact" — which does nothing for a window held by tool schemas. Three lines
+now print under the existing summary, one each for the tool specs (the schemas the model is
+offered), the history and the system prompt (context files, skills index, prompt blocks), with the
+share each holds. The summary line is unchanged and its number is the sum of exactly those parts,
+so the breakdown cannot become a second opinion about the total.
+
+### `shell_allowlist` refuses an interpreter at load (`#2609`)
+
+`shell_allowlist` is documented as the way to constrain `shell`, and nothing stopped the list
+itself from naming an interpreter: `["python3"]` was "run arbitrary Python", because
+`python3 -c '…'` has no character in `SHELL_META` and the program is on the list. A code-owned,
+non-configurable table now refuses an entry whose program's *flags* are a command — interpreters
+and shells, launchers, package managers, hook runners, tools whose flags run code, destructive
+tools — with the reason in the refusal. Names normalise by basename, lowercased, version-suffixed
+stripped, so `python3.11`, `/usr/bin/env` and `mkfs.ext4` are caught and not only the exact
+spelling. `doctor` and `config check` name the entry and give a fix for an install that already
+carries such a list, read out of the raw TOML because the file itself refuses to open. `git` is
+still refused — for running hooks, not for being dangerous — and arguments are not inspected at
+all: that is a shell parser, and `risk.rs` says why this tree does not write one.
+
+### A route that failed stays benched across runs (`#2608`)
+
+`router.rs` kept `next` and the hop trail in memory, per run, and the chain was rebuilt for every
+run — so every run, every cron tick, every flare and every `delegate` started at the front of the
+chain and paid the dead route's connect timeout again, about fourteen seconds with
+`max_retries = 3`. One row per route name now lives in `sessions.db`, beside `turn_routes` (which
+records *which* route served a turn; this answers the future), and the router consults it.
+
+The policy sits in one place, `route_health.rs`: a cooling-off ladder of 1, 5 and 30 minutes by
+trip count; `provider.soft_trip_after` for the transient threshold, negative meaning transient
+failures never bench a route; `provider.cooldown_secs` to replace the ladder; hard and soft trips;
+a per-reason TTL, so a transient blip clears in about a minute while a depleted account keeps the
+long window; `Retry-After` beating the ladder, because waiting half an hour for a limit that lifts
+in ninety seconds is a self-inflicted outage; and a terminal state apart from a temporary one, so
+a revoked credential is not re-entered into rotation to fail again.
+
+The failure taxonomy the tree was missing folds in here too: a 402 or a body saying the account is
+out of credit is now a **billing** trip that hops to a healthy route behind it instead of failing
+the run, a revoked credential is terminal, a plain wrong key (401/403) benches nothing because it
+is a config error and not an outage, a content-policy refusal hops without moving the score, a
+stream that already reached the caller never trips, Ctrl-C leaves the state alone, and a run with
+every route benched still tries them all in chain order and still fails with the provider's real
+reason.
+
+A skipped route says so in the hop line (`cooling off (52 s left)`). `eclipse route health` prints
+the table and `--reset <name>` clears one; `doctor` reports every benched route with its window,
+its last error and a fix naming the reset; and the dashboard's route list shows the same state
+beside the route with the same reset on the page.
+
 ## [0.38.18] — 2026-12-26
 
 A delivery release: a file a reply hands over on its `MEDIA:` line is served wherever its lane wrote it — a rendered clip under the render root streams and downloads in the dashboard and the Android app instead of drawing a card nothing can play — and the download route's 64 MiB refusal names the streaming route, which the Android app now fetches a delivered clip from; the config shape does not move, and this build ships **35**.

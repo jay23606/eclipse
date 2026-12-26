@@ -341,6 +341,12 @@
   .routecard .rprobe.ok { color:var(--ok); }
   .routecard .rprobe.bad { color:var(--bad); }
   .routecard .rprobe:empty { display:none; }
+  /* `#2608`: the breaker's state beside the route it holds down. */
+  .routecard .rhealth { font-size:11.5px; padding:1px 6px; border:1px solid var(--line);
+    border-radius:9px; white-space:nowrap; }
+  .routecard .rhealth.warn { color:var(--warn); border-color:var(--warn); }
+  .routecard .rhealth.bad { color:var(--bad); border-color:var(--bad); }
+  .routecard .rhealth.ok { color:var(--dim); }
   .routecard .rconfirm { margin-top:8px; padding-top:8px; border-top:1px solid var(--line);
     display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--warn); }
   .routecard .rconfirm code { font:11.5px/1.4 ui-monospace, monospace; color:var(--fg); }
@@ -5824,6 +5830,26 @@
     meta.appendChild(keySpan);
     top.appendChild(meta);
 
+    // `#2608`: the route that is benched, and how long is left. The breaker is invisible when it
+    // works — a skip turns a 14-second timeout into an instant hop — so the state has to show
+    // somewhere, and the route it belongs to is where a person looks. `health: null` is "never
+    // failed", which is why nothing is drawn for it.
+    if (route.health) {
+      const h = route.health;
+      const pill = document.createElement('span');
+      pill.className = 'rhealth ' + (h.open ? (h.terminal ? 'bad' : 'warn') : 'ok');
+      if (h.open) {
+        pill.textContent = h.terminal
+          ? 'benched until fixed'
+          : 'cooling off · ' + h.remaining_secs + ' s left';
+        pill.title = (h.last_error || '') + (h.trips ? ' · trips ' + h.trips : '');
+      } else {
+        pill.textContent = 'recovered';
+        pill.title = h.last_error || '';
+      }
+      top.appendChild(pill);
+    }
+
     const acts = document.createElement('div');
     acts.className = 'racts';
     const probe = document.createElement('div');
@@ -5868,6 +5894,36 @@
     editBtn.addEventListener('click', () => openRouteForm(route));
     acts.appendChild(editBtn);
 
+    // `#2608`: the CLI's `route health --reset <name>`, on the page. A bench is cleared after the
+    // server or the account is fixed, so it is only offered when there is something to clear.
+    if (route.health && route.health.open) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.textContent = 'reset health';
+      resetBtn.title = 'trust this route again — clears its bench so the next run tries it first';
+      resetBtn.addEventListener('click', async () => {
+        resetBtn.disabled = true;
+        try {
+          const r = await fetch('/api/routes/' + encodeURIComponent(route.name) + '/health', {
+            method: 'DELETE',
+          });
+          if (r.status === 401) return location.reload();
+          if (!r.ok) {
+            const data = await r.json().catch(() => ({}));
+            probe.className = 'rprobe bad';
+            probe.textContent = data.error || ('HTTP ' + r.status);
+            resetBtn.disabled = false;
+            return;
+          }
+          refreshRoutesQuiet();
+        } catch (e) {
+          probe.className = 'rprobe bad';
+          probe.textContent = String(e);
+          resetBtn.disabled = false;
+        }
+      });
+      acts.appendChild(resetBtn);
+    }
     const confirmBox = document.createElement('div');
     confirmBox.className = 'rconfirm';
     confirmBox.hidden = true;

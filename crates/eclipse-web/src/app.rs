@@ -1577,6 +1577,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/routes/roles", put(update_route_roles))
         .route("/api/routes/test", post(test_route))
         .route("/api/routes/:name", put(update_route).delete(remove_route))
+        .route(
+            "/api/routes/:name/health",
+            get(get_route_health).delete(reset_route_health),
+        )
         // A message body is text a person pasted, not a file: the cap is generous enough for a long
         // error log and small enough that one request cannot be a memory event. `refuse_oversized`
         // runs first and answers over the declared length, so the refusal is a sentence rather than
@@ -6811,6 +6815,34 @@ fn route_row(
     })
 }
 
+/// `#2608`: the breaker's state for one route, as the route list draws it.
+///
+/// Read from the state's own store rather than from the agent, because the state is deliberately
+/// *not* in memory: it outlives the run, and a dashboard that read a per-run `Mutex` would show
+/// every route healthy while every turn skipped one. `health: null` when nothing is on record, so
+/// the page can tell "never failed" from "failed and recovered" without a second field.
+fn route_health_json(
+    store: &eclipse_core::session::SessionStore,
+    route: &str,
+) -> serde_json::Value {
+    let Ok(h) = store.route_health(route) else {
+        return serde_json::Value::Null;
+    };
+    if h.last_at_ms == 0 && h.last_error.is_none() && h.trips == 0 {
+        return serde_json::Value::Null;
+    }
+    let now = eclipse_core::route_health::now_ms();
+    json!({
+        "open": h.is_open(now),
+        "terminal": h.terminal,
+        "remaining_secs": h.remaining_secs(now),
+        "fails": h.fails,
+        "trips": h.trips,
+        "last_error": h.last_error,
+        "last_at_ms": h.last_at_ms,
+    })
+}
+
 fn non_empty_trimmed(s: &str) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
@@ -7221,7 +7253,15 @@ async fn list_routes(State(st): State<Shared>) -> Response {
     let routes: Vec<serde_json::Value> = cfg
         .declared_routes()
         .iter()
-        .map(|r| route_row(&cfg, r, &base_facts, overlay_facts.as_ref()))
+        .map(|r| {
+            // `#2608`: the breaker's state beside every route, so the page shows which one is
+            // benched and for how long instead of leaving a person to guess at a silent skip.
+            let mut row = route_row(&cfg, r, &base_facts, overlay_facts.as_ref());
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("health".into(), route_health_json(&st.store, &r.name));
+            }
+            row
+        })
         .collect();
     Json(json!({
         "profile": cfg.profile_name(),
@@ -7232,6 +7272,50 @@ async fn list_routes(State(st): State<Shared>) -> Response {
         "wire_profiles": wire_profiles_list(&st),
         "presets": route_presets(),
         "defaults": route_defaults(),
+    }))
+    .into_response()
+}
+
+/// `GET /api/routes/:name/health` — one route's breaker state (`#2608`).
+///
+/// `health: null` when nothing is on record, so a page can tell "never failed" from "failed and
+/// recovered" without a second field.
+async fn get_route_health(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    // No config read: the health table is the store's, and a route that has no row still answers
+    // `health: null` rather than 404 — the page asks about routes it just listed.
+    Json(json!({
+        "route": name,
+        "health": route_health_json(&st.store, &name),
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/routes/:name/health` — the dashboard's half of
+/// `eclipse route health --reset <name>` (`#2608`).
+///
+/// A bench is something a person clears after fixing the server or topping up the account, so the
+/// page needs the same verb the CLI has. It is a health-table write and nothing else: no config
+/// key moves, so the runtime is not rebuilt and no route is added or removed.
+async fn reset_route_health(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let route = name.clone();
+    let store = st.store.clone();
+    let cleared = match blocking(move || store.reset_route_health(&route)).await {
+        Some(Ok(cleared)) => cleared,
+        Some(Err(e)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+        None => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the blocking pool did not take the reset; try again",
+            )
+            .into_response()
+        }
+    };
+    Json(json!({
+        "route": name,
+        "cleared": cleared,
+        "health": serde_json::Value::Null,
     }))
     .into_response()
 }
@@ -12363,6 +12447,121 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         assert!(!disp.contains('\n') && !disp.contains('\r'), "{disp:?}");
+    }
+
+    /// `#2608`: the dashboard's route list carries the breaker's state, and `DELETE
+    /// /api/routes/:name/health` is the CLI's `--reset` on the page. A route with nothing on
+    /// record answers `health: null` so the page can tell "never failed" from "recovered".
+    #[tokio::test]
+    async fn a_benched_route_shows_in_the_route_list_and_can_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n\
+                 [tools]\nworkspace_root = {ws:?}\n",
+                ws = ws
+            ),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+
+        // Nothing on record yet: every route answers `health: null`.
+        let (status, _, raw) = get_raw(Arc::clone(&st), "/api/routes").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let default = body["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "default")
+            .expect("the default route is in the list");
+        assert!(
+            default["health"].is_null(),
+            "a route that never failed is null, not an open bench: {}",
+            default["health"]
+        );
+
+        // Bench it, as a failed run would.
+        let now = eclipse_core::route_health::now_ms();
+        let bench = eclipse_core::route_health::after_failure(
+            &eclipse_core::route_health::Health {
+                route: "default".into(),
+                ..eclipse_core::route_health::Health::default()
+            },
+            eclipse_core::route_health::Bench::Billing,
+            now,
+            "HTTP 402",
+            3,
+            0,
+            None,
+        );
+        SessionStore::new(dir.path().join("sessions"))
+            .set_route_health(&bench)
+            .unwrap();
+
+        let (status, _, raw) = get_raw(Arc::clone(&st), "/api/routes").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let default = body["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "default")
+            .unwrap();
+        assert_eq!(default["health"]["open"], true, "{}", default["health"]);
+        assert_eq!(default["health"]["last_error"], "HTTP 402");
+        assert!(
+            default["health"]["remaining_secs"].as_u64().unwrap_or(0) > 0,
+            "the window is named so the page can say how long is left: {}",
+            default["health"]
+        );
+
+        // The reset: the same verb the CLI has, and it reports whether anything was cleared.
+        let req = HttpRequest::delete("/api/routes/default/health")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF);
+        let r = router(Arc::clone(&st))
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["cleared"], true, "{body}");
+
+        // And the route is trusted again: no row, so `health` is null.
+        let (_, _, raw) = get_raw(Arc::clone(&st), "/api/routes").await;
+        let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let default = body["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "default")
+            .unwrap();
+        assert!(default["health"].is_null(), "{}", default["health"]);
+
+        // A second reset finds nothing, and says so rather than failing.
+        let req = HttpRequest::delete("/api/routes/default/health")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF);
+        let r = router(st)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["cleared"], false, "{body}");
     }
 
     #[tokio::test]

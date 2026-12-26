@@ -268,6 +268,49 @@ pub struct RouterEntry {
     pub provider: Arc<dyn ChatProvider>,
 }
 
+/// Where a router reads and writes route health across runs (`#2608`).
+///
+/// A trait rather than a `SessionStore` because the router's tests have no store, and because the
+/// one thing the router needs is narrower than the store: read one route's row, write it back.
+/// The `SessionStore` implementation lives beside the table it reads (`session.rs`), so no new
+/// plumbing reaches the run loop — it already holds a store.
+pub trait HealthLog: Send + Sync {
+    /// One route's row. A route with no row is usable, which every caller reads as a closed one.
+    fn read(&self, route: &str) -> Option<crate::route_health::Health>;
+    /// Write the row after an attempt.
+    fn write(&self, health: &crate::route_health::Health);
+}
+
+impl HealthLog for crate::session::SessionStore {
+    fn read(&self, route: &str) -> Option<crate::route_health::Health> {
+        // A store that cannot answer is a store with nothing to say about health: the breaker
+        // degrades to the in-memory behaviour it had before, never to a failure of the turn.
+        self.route_health(route).ok()
+    }
+
+    fn write(&self, health: &crate::route_health::Health) {
+        let _ = self.set_route_health(health);
+    }
+}
+
+/// How a router decides whether to trust a route's health (`#2608`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthPolicy {
+    /// Consecutive transient failures that trip a route. A negative value never trips one.
+    pub soft_trip_after: i32,
+    /// Replaces the ladder's window when positive; `0` keeps the ladder.
+    pub cooldown_secs: u64,
+}
+
+impl Default for HealthPolicy {
+    fn default() -> Self {
+        Self {
+            soft_trip_after: crate::route_health::DEFAULT_SOFT_TRIP_AFTER,
+            cooldown_secs: 0,
+        }
+    }
+}
+
 struct State {
     /// The route the next turn starts on. Only ever moves forward.
     next: usize,
@@ -280,6 +323,10 @@ struct State {
 pub struct Router {
     entries: Vec<RouterEntry>,
     state: Mutex<State>,
+    /// Where route health is read and written so a bench outlives the run (`#2608`). `None` is
+    /// the in-memory behaviour: a route that failed is forgotten when the run ends.
+    health: Option<Arc<dyn HealthLog>>,
+    policy: HealthPolicy,
 }
 
 /// The three ways the loop asks for a reply; the router forwards each unchanged.
@@ -305,7 +352,22 @@ impl Router {
                 hops: Vec::new(),
                 usage: None,
             }),
+            health: None,
+            policy: HealthPolicy::default(),
         })
+    }
+
+    /// Read and write route health through `log`, so a route that failed is still benched on the
+    /// **next** run (`#2608`). Without it the router keeps the in-memory behaviour it had.
+    pub fn with_health(mut self, log: Arc<dyn HealthLog>) -> Self {
+        self.health = Some(log);
+        self
+    }
+
+    /// The knobs for the breaker's own policy (`#2608`).
+    pub fn with_health_policy(mut self, policy: HealthPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -335,6 +397,40 @@ impl Router {
         call: Call<'_>,
     ) -> Result<(Message, Option<TurnUsage>)> {
         let mut idx = self.state().next;
+        // `#2608`: a route the breaker has benched is skipped, and the hop says why. But a
+        // cooling-off window must never turn a dead route into a hard outage: if **every** route
+        // ahead is benched, nothing is skipped and the whole chain is tried in order, so the run
+        // still fails with the provider's real reason rather than with a bench it never asked
+        // about. So the skip only happens when there is a usable route to skip to.
+        let now = crate::route_health::now_ms();
+        if let Some(log) = &self.health {
+            let open_at = |i: usize| {
+                self.entries
+                    .get(i)
+                    .and_then(|e| log.read(&e.name))
+                    .and_then(|h| h.cooling_reason(now))
+            };
+            let head = idx;
+            let usable = (head..self.entries.len()).any(|i| open_at(i).is_none());
+            if usable {
+                while let Some(reason) = open_at(idx) {
+                    // A route with nowhere to go is always tried: it is the last chance.
+                    let Some(next) = self.entries.get(idx + 1).map(|e| e.name.clone()) else {
+                        break;
+                    };
+                    {
+                        let mut st = self.state();
+                        st.hops.push(Hop {
+                            from: self.entries[idx].name.clone(),
+                            to: next,
+                            reason,
+                        });
+                        st.next = idx + 1;
+                    }
+                    idx += 1;
+                }
+            }
+        }
         loop {
             let Some(entry) = self.entries.get(idx) else {
                 return Err(Error::provider("the route chain ran out of routes"));
@@ -373,6 +469,11 @@ impl Router {
             };
             let err = match result {
                 Ok((reply, usage)) => {
+                    // `#2608`: a route that answered is fully trusted again — a success clears
+                    // the row, so a recovered route is not left benched by an old failure.
+                    if let Some(log) = &self.health {
+                        log.write(&crate::route_health::after_success_named(&entry.name));
+                    }
                     let mut st = self.state();
                     st.next = idx;
                     st.usage = usage.clone();
@@ -386,7 +487,21 @@ impl Router {
             let trail = self.state().hops.clone();
             let next_name = self.entries.get(idx + 1).map(|e| e.name.clone());
             let has_next = next_name.is_some();
-            let stop = if !failure.is_retryable() {
+            // `#2608`: what this failure says about the route's health. `after_text` is the
+            // `AfterText` rule applied to health: a stream that already reached the caller never
+            // trips, because replaying text the reader has seen is worse than failing.
+            let after_text = shown.load(Ordering::Relaxed) > 0;
+            let verdict = crate::route_health::verdict_for(&failure, after_text);
+            // A billing failure is a *hop*, not a failed run: an out-of-credit route has a healthy
+            // one behind it, and `is_retryable` says no to 402 only because repeating the same
+            // request would fail the same way. Moving to the next route is the answer here.
+            let billing = matches!(
+                verdict,
+                crate::route_health::Verdict::Broken(crate::route_health::Bench::Billing)
+            );
+            let stop = if billing && has_next && !after_text {
+                None
+            } else if !failure.is_retryable() {
                 Some(RouteStop::Failed)
             } else if !has_next {
                 Some(if trail.is_empty() {
@@ -394,11 +509,33 @@ impl Router {
                 } else {
                     RouteStop::Exhausted
                 })
-            } else if shown.load(Ordering::Relaxed) > 0 {
+            } else if after_text {
                 Some(RouteStop::AfterText)
             } else {
                 None
             };
+            // Record the health after the decision, so a stream that stopped the turn for
+            // `AfterText` is not charged to the route (`verdict_for` already answered Neutral).
+            if let Some(log) = &self.health {
+                if let crate::route_health::Verdict::Broken(bench) = verdict {
+                    let before =
+                        log.read(&entry.name)
+                            .unwrap_or_else(|| crate::route_health::Health {
+                                route: entry.name.clone(),
+                                ..crate::route_health::Health::default()
+                            });
+                    let next = crate::route_health::after_failure(
+                        &before,
+                        bench,
+                        now,
+                        &failure.short_reason(),
+                        self.policy.soft_trip_after,
+                        self.policy.cooldown_secs,
+                        crate::route_health::retry_after_secs(&failure),
+                    );
+                    log.write(&next);
+                }
+            }
             if let Some(stop) = stop {
                 return Err(Error::Provider(ProviderFailure::Routed {
                     route: entry.name.clone(),
@@ -980,5 +1117,292 @@ mod tests {
         assert!(!f.is_retryable());
         assert_eq!(f.short_reason(), "HTTP 401");
         assert_eq!(f.body(), Some("nope"));
+    }
+
+    /// An in-memory [`HealthLog`] standing in for `sessions.db`, so a test can prove the breaker
+    /// carries a route's state from one run to the next.
+    #[derive(Default)]
+    struct MemoryHealth {
+        rows: Mutex<std::collections::HashMap<String, crate::route_health::Health>>,
+    }
+
+    impl MemoryHealth {
+        fn get(&self, route: &str) -> Option<crate::route_health::Health> {
+            self.rows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(route)
+                .cloned()
+        }
+
+        /// Put a route in a benched state, as a previous run would have left it.
+        fn bench(&self, route: &str, bench: crate::route_health::Bench, why: &str) {
+            let now = crate::route_health::now_ms();
+            let next = crate::route_health::after_failure(
+                &crate::route_health::Health {
+                    route: route.to_string(),
+                    ..crate::route_health::Health::default()
+                },
+                bench,
+                now,
+                why,
+                1,
+                0,
+                None,
+            );
+            self.rows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(route.to_string(), next);
+        }
+    }
+
+    impl HealthLog for MemoryHealth {
+        fn read(&self, route: &str) -> Option<crate::route_health::Health> {
+            self.get(route)
+        }
+        fn write(&self, health: &crate::route_health::Health) {
+            let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+            if health.fails == 0
+                && health.trips == 0
+                && health.open_until_ms == 0
+                && !health.terminal
+                && health.last_error.is_none()
+                && health.last_at_ms == 0
+            {
+                rows.remove(&health.route);
+            } else {
+                rows.insert(health.route.clone(), health.clone());
+            }
+        }
+    }
+
+    fn router_with(chain: &[(&str, &Arc<Scripted>)], log: Arc<MemoryHealth>) -> Router {
+        router(chain).with_health(log)
+    }
+
+    /// `#2608`: a route that failed transiently is skipped on the **next** run, and the hop says
+    /// why (`cooling off`), not the same 14-second timeout again. This is the whole point of the
+    /// issue: `router.rs` kept `next` in memory per run, so every run started at index 0.
+    ///
+    /// The default threshold is three in a row, so this is three runs that each hop to `b`, and a
+    /// fourth that does not ask `a` at all.
+    #[tokio::test]
+    async fn a_route_that_failed_is_skipped_on_the_next_run() {
+        let log = Arc::new(MemoryHealth::default());
+        let a = Scripted::new(vec![status(503), status(503), status(503), reply("never")]);
+        let b = Scripted::new(vec![reply("b1"), reply("b2"), reply("b3"), reply("b4")]);
+        for n in 1..=3 {
+            let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+            assert_eq!(text(&r.chat(&[], &[]).await.unwrap()), format!("b{n}"));
+            assert_eq!(
+                a.calls(),
+                n,
+                "run {n} still tried a: the threshold is three"
+            );
+        }
+        // The fourth run: a is benched, so it is not asked at all.
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert_eq!(text(&r.chat(&[], &[]).await.unwrap()), "b4");
+        assert_eq!(a.calls(), 3, "a is benched — this run never asked it");
+        let said = describe_hops(&r.hops()).expect("the skip is a hop with a reason");
+        assert!(
+            said.contains("cooling off"),
+            "the hop says why the route was skipped: {said}"
+        );
+        assert!(said.contains('a'), "and names the route: {said}");
+    }
+
+    /// A route already benched from an earlier run is skipped without a call at all when there is
+    /// anywhere else to go.
+    #[tokio::test]
+    async fn a_benched_route_at_the_head_of_the_chain_is_never_called() {
+        let log = Arc::new(MemoryHealth::default());
+        log.bench("a", crate::route_health::Bench::Billing, "HTTP 402");
+        let a = Scripted::new(vec![reply("never")]);
+        let b = Scripted::new(vec![reply("from b")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert_eq!(text(&r.chat(&[], &[]).await.unwrap()), "from b");
+        assert_eq!(a.calls(), 0, "a benched route is not asked at all");
+    }
+
+    /// A cooling-off window must never turn a dead route into a **hard outage**: a run with every
+    /// route open still tries them all, in chain order, and still fails with the real reason.
+    #[tokio::test]
+    async fn every_route_open_still_tries_them_and_fails_with_the_real_reason() {
+        let log = Arc::new(MemoryHealth::default());
+        log.bench("a", crate::route_health::Bench::Transient, "HTTP 503");
+        log.bench("b", crate::route_health::Bench::Transient, "HTTP 503");
+        log.bench("c", crate::route_health::Bench::Transient, "HTTP 503");
+        let a = Scripted::new(vec![status(503)]);
+        let b = Scripted::new(vec![status(503)]);
+        let c = Scripted::new(vec![status(503)]);
+        let r = router_with(&[("a", &a), ("b", &b), ("c", &c)], Arc::clone(&log));
+        let err = r.chat(&[], &[]).await.unwrap_err();
+        assert_eq!(
+            (a.calls(), b.calls(), c.calls()),
+            (1, 1, 1),
+            "all three were tried"
+        );
+        let said = err.to_string();
+        assert!(
+            said.contains("every route failed") && said.contains("503"),
+            "the real reason, not a cooling-off line: {said}"
+        );
+    }
+
+    /// A wrong key (401/403) does **not** bench the route: it is a config error, not an outage,
+    /// and recording it as a dead route would hide it behind a slower success next run.
+    #[tokio::test]
+    async fn a_wrong_key_does_not_bench_the_route() {
+        let log = Arc::new(MemoryHealth::default());
+        let a = Scripted::new(vec![status(401), reply("fixed now")]);
+        let b = Scripted::new(vec![reply("from b")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert!(r.chat(&[], &[]).await.is_err(), "a 401 fails the run");
+        assert!(
+            log.get("a").is_none(),
+            "a wrong key leaves no health row: {:?}",
+            log.get("a")
+        );
+        // The next run tries a first, as it always did, and the fixed key answers.
+        let r2 = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert_eq!(
+            text(&r2.chat(&[], &[]).await.unwrap()),
+            "fixed now",
+            "the route was never benched, so the next run asks it first"
+        );
+    }
+
+    /// A content-policy refusal hops but leaves the health row untouched: three refusals of one
+    /// prompt would otherwise bench a working backend.
+    #[tokio::test]
+    async fn a_content_policy_refusal_leaves_the_health_row_untouched() {
+        let log = Arc::new(MemoryHealth::default());
+        let refusal = || {
+            Err(Error::Provider(ProviderFailure::InvalidRequest(
+                HttpFailure {
+                    status: 400,
+                    body: r#"{"error":"blocked by our content policy"}"#.into(),
+                    ..HttpFailure::default()
+                },
+            )))
+        };
+        let a = Scripted::new(vec![refusal(), refusal(), refusal()]);
+        let b = Scripted::new(vec![reply("from b")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        let _ = r.chat(&[], &[]).await;
+        assert!(
+            log.get("a").is_none(),
+            "a policy refusal must not leave a health row behind: {:?}",
+            log.get("a")
+        );
+    }
+
+    /// A billing failure (402) hops to the next route and hard-trips the current one — today 402
+    /// is not retryable and has no vocabulary anywhere in the tree, so an out-of-credit route
+    /// failed the run instead of hopping to a healthy one behind it.
+    #[tokio::test]
+    async fn an_out_of_credit_route_hops_and_hard_trips() {
+        let log = Arc::new(MemoryHealth::default());
+        let payment = || {
+            Err(Error::Provider(ProviderFailure::Http(HttpFailure {
+                status: 402,
+                body: r#"{"error":"insufficient_quota"}"#.into(),
+                ..HttpFailure::default()
+            })))
+        };
+        let a = Scripted::new(vec![payment()]);
+        let b = Scripted::new(vec![reply("from b"), reply("b again")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert_eq!(
+            text(&r.chat(&[], &[]).await.unwrap()),
+            "from b",
+            "402 hops rather than failing the run"
+        );
+        let row = log.get("a").expect("the out-of-credit route is on record");
+        assert!(row.is_open(crate::route_health::now_ms()), "and benched");
+        // The next run does not pay a's 402 again.
+        let r2 = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert_eq!(text(&r2.chat(&[], &[]).await.unwrap()), "b again");
+        assert_eq!(
+            a.calls(),
+            1,
+            "benched by the billing trip, not called again"
+        );
+    }
+
+    /// A success clears the row: a route that recovers is fully trusted again.
+    #[tokio::test]
+    async fn a_success_clears_a_route_that_had_failed() {
+        let log = Arc::new(MemoryHealth::default());
+        log.bench("a", crate::route_health::Bench::Transient, "HTTP 503");
+        // Now a would answer — but the row still says open, and the skip is head-of-chain only
+        // when there is somewhere else to go, so give it nowhere else.
+        let a = Scripted::new(vec![reply("from a")]);
+        let r = router_with(&[("a", &a)], Arc::clone(&log));
+        assert_eq!(text(&r.chat(&[], &[]).await.unwrap()), "from a");
+        assert!(
+            log.get("a").is_none(),
+            "a success cleared the row: {:?}",
+            log.get("a")
+        );
+    }
+
+    /// Ctrl-C is not evidence the provider is down: a cancelled run leaves the state alone.
+    #[tokio::test]
+    async fn a_cancelled_run_leaves_the_health_row_alone() {
+        let log = Arc::new(MemoryHealth::default());
+        // `Error::Cancelled` is not a `ProviderFailure`, so it never reaches the breaker at all.
+        let a = Scripted::new(vec![Err(Error::Cancelled)]);
+        let b = Scripted::new(vec![reply("from b")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert!(r.chat(&[], &[]).await.is_err());
+        assert!(
+            log.get("a").is_none(),
+            "cancellation says nothing about the route: {:?}",
+            log.get("a")
+        );
+    }
+
+    /// A stream that already reached the caller never trips the route: replaying text the reader
+    /// has seen is worse than failing.
+    #[tokio::test]
+    async fn a_failure_after_text_never_trips_the_route() {
+        let log = Arc::new(MemoryHealth::default());
+        let a = Scripted::streaming_then(
+            "partial",
+            Err(Error::Provider(ProviderFailure::Truncated {
+                message: "connection reset".into(),
+                streamed_chars: 7,
+            })),
+        );
+        let b = Scripted::new(vec![reply("from b")]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        let got = r.chat_stream(&[], &[], &|_| {}).await;
+        assert!(got.is_err(), "the turn fails rather than replaying");
+        assert!(
+            log.get("a").is_none(),
+            "the text was already shown, so nothing is charged to the route: {:?}",
+            log.get("a")
+        );
+    }
+
+    /// A transient failure needs the threshold in a row: with `soft_trip_after = 1` one 503 is
+    /// enough, which is what `eclipse config set provider.soft_trip_after 1` asks for.
+    #[tokio::test]
+    async fn the_threshold_is_the_one_the_policy_names() {
+        let log = Arc::new(MemoryHealth::default());
+        let a = Scripted::new(vec![status(503)]);
+        let b = Scripted::new(vec![reply("from b"), reply("b again")]);
+        let r = router(&[("a", &a), ("b", &b)])
+            .with_health(Arc::clone(&log) as Arc<dyn HealthLog>)
+            .with_health_policy(HealthPolicy {
+                soft_trip_after: 1,
+                cooldown_secs: 0,
+            });
+        assert_eq!(text(&r.chat(&[], &[]).await.unwrap()), "from b");
+        let row = log.get("a").expect("one failure trips at a threshold of 1");
+        assert!(row.is_open(crate::route_health::now_ms()));
     }
 }
