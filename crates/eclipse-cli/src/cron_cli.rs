@@ -421,9 +421,11 @@ pub async fn run(
         if let Some(deliver) = &job.deliver {
             let target = expand_path(deliver);
             let written = match target.parent() {
-                Some(dir) => std::fs::create_dir_all(dir)
+                // `#2652`: `Path::new("report.md").parent()` is `Some("")`, and `create_dir_all("")`
+                // fails with ENOENT — so a bare relative `deliver` filename failed every run.
+                Some(dir) if !dir.as_os_str().is_empty() => std::fs::create_dir_all(dir)
                     .map_err(|e| format!("creating {}: {e}", dir.display())),
-                None => Ok(()),
+                _ => Ok(()),
             }
             .and_then(|()| {
                 // One header, not two: a failed job's body already starts with

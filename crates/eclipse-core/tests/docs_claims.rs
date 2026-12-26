@@ -437,13 +437,52 @@ fn what_is_next_names_this_release_and_no_shipped_issue() {
         next.contains(version),
         "the plan names a release other than {version}: {next}"
     );
-    for shipped in ["#1619", "#1620", "#1621"] {
-        let described = next
-            .lines()
-            .any(|line| line.starts_with("**") && line.contains(shipped));
+    // `#2675`: the shipped set is the changelog's own, not three issue numbers typed here. The
+    // guard checked `#1619`, `#1620` and `#1621` — the issues that were stale when it was
+    // written — so the drift it exists to stop went unnoticed for every issue after them. The
+    // registry is `heading_issues` over every `## [x.y.z]` section, the same parse the duplicate
+    // check uses.
+    //
+    // The newest release is excluded: a `What is next` paragraph is allowed to name the version
+    // being cut and the issues that landed in it — that is what `next.contains(version)` above
+    // is asking for. Everything older is history, and history must not be advertised as work.
+    let changelog = read("CHANGELOG.md");
+    let mut shipped: Vec<String> = Vec::new();
+    for (index, release) in releases(&changelog).iter().enumerate() {
+        if index == 0 {
+            // The first block is the newest release — `releases` keeps the file's order.
+            continue;
+        }
+        shipped.extend(heading_issues(release));
+    }
+    shipped.sort();
+    shipped.dedup();
+    assert!(
+        shipped.len() > 3,
+        "the changelog parse found fewer issues than the three that were hard-coded: {shipped:?}"
+    );
+    // A paragraph that says a version is *released* is a retrospective, and naming the issues
+    // that shipped in it is its point. What this guard is about is a shipped issue written up as
+    // work still to do — the paragraph that opens the round the section is planning.
+    let is_retrospective = |paragraph: &str| {
+        paragraph.starts_with("**")
+            && (paragraph.contains(" is released")
+                || paragraph.contains("** was")
+                || paragraph.contains(" was the"))
+    };
+    let paragraphs: Vec<&str> = next
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    for issue in &shipped {
+        let described = paragraphs
+            .iter()
+            .find(|p| p.starts_with("**") && p.contains(issue) && !is_retrospective(p));
         assert!(
-            !described,
-            "`{shipped}` has a paragraph of its own in What is next, and it shipped: {next}"
+            described.is_none(),
+            "`{issue}` has a paragraph of its own in What is next, and it shipped: {:?}",
+            described
         );
     }
 }

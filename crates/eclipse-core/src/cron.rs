@@ -106,6 +106,11 @@ pub const MIN_EVERY_SECS: u64 = 60;
 
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
+/// `#2662`: how long a `monitor = ["…"]` command may run before the tick gives up on it and kills
+/// it. The URL arm already had this budget (`http::get`'s 20 s); the script arm had none, so a
+/// command that hung held `cron.lock` forever and no later tick could run.
+const MONITOR_SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl Schedule {
     /// What the file said, as someone would write it back.
     pub fn describe(&self) -> String {
@@ -1038,7 +1043,22 @@ async fn monitor_text_capped(
                 let mut err = Vec::new();
                 stderr.read_to_end(&mut err).await.map(|_| err)
             };
-            let (out, err) = tokio::join!(read_stdout, read_stderr);
+            let (out, err) = match tokio::time::timeout(MONITOR_SCRIPT_TIMEOUT, async {
+                tokio::join!(read_stdout, read_stderr)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                // `#2662`: the URL arm above has a 20 s deadline; this one had none — a command
+                // that hung, or one that never closed its pipes, held the cron lock forever.
+                Err(_) => {
+                    let _ = child.kill().await;
+                    return Err(Error::Monitor(format!(
+                        "`{program}` did not finish within {} s",
+                        MONITOR_SCRIPT_TIMEOUT.as_secs()
+                    )));
+                }
+            };
             let out = out.map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
             let err = err.map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
             if out.len() > cap {
@@ -1049,10 +1069,16 @@ async fn monitor_text_capped(
                     "`{program}` printed more than the {cap} bytes a monitor reading may hold"
                 )));
             }
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            let status = match tokio::time::timeout(MONITOR_SCRIPT_TIMEOUT, child.wait()).await {
+                Ok(status) => status.map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    return Err(Error::Monitor(format!(
+                        "`{program}` did not exit within {} s",
+                        MONITOR_SCRIPT_TIMEOUT.as_secs()
+                    )));
+                }
+            };
             if !status.success() {
                 return Err(Error::Monitor(format!(
                     "`{program}` exited {}: {}",

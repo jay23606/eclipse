@@ -214,6 +214,9 @@ impl EventPrinter {
             // not into the answer — a piping caller captures stdout, and a notice about the route
             // is not part of what the model said.
             AgentEvent::Notice(text) => {
+                // `#2651`: every other row here goes through `sanitize`; this one wrote the text
+                // raw, so a control sequence or a carriage return in a notice reached the terminal.
+                let text = sanitize(text, false);
                 let _ = writeln!(err, "{}", style.dim(&format!("⚑ {text}")));
             }
             // `#1486`: the recall happened before the first request, so it is drawn where the run

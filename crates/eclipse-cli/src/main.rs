@@ -1078,7 +1078,13 @@ fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
 /// Worse, the first message in it minted a `native` row under that id (`append_seq`), so
 /// everything said there was filed under a conversation it never belonged to. Refusing here —
 /// before either front draws a frame — is what makes "opens or refuses, never creates" true on
-/// both.
+/// both: the interactive front (TUI and REPL) and the resume path.
+///
+/// `#2648` (filed and wrong): this is **not** what `eclipse run -s <id>` does, on purpose. A run
+/// takes an id and creates the session under it if it is new — that is how `run -s s2
+/// --approvals-out` files a run the `eclipse approve <id>` command can then find, and six tests
+/// (and any script that names a run up front) depend on it. Refusing there would be adding a wall
+/// to the one command whose job is to start a conversation.
 fn open_named_session(store: &SessionStore, cfg: &Config, session: &str) -> Result<()> {
     if store.exists(session) {
         return Ok(());
@@ -5237,10 +5243,10 @@ async fn real_main() -> Result<()> {
                                 style.dim("fix:")
                             );
                         }
-                        if *strict {
-                            std::process::exit(1);
-                        }
-                        return Ok(());
+                        // `#2649`: a shell_allowlist refusal is not a warning with a strict flag —
+                        // the config does not load at all, so no command can run. Exit 1 the way
+                        // every other `load_config` failure does.
+                        std::process::exit(1);
                     }
                 };
                 let code = check_config(&cfg, &cli, &style, *strict, *json).await?;

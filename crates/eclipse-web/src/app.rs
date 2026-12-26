@@ -7242,8 +7242,28 @@ async fn list_routes(State(st): State<Shared>) -> Response {
     let home = cfg.home(&eclipse_core::config::process_env);
     let path = short_path(&write_path, home.as_deref());
     let st_layers = st.clone();
-    let Some((base_facts, overlay_facts)) = blocking(move || read_route_layers(&st_layers)).await
-    else {
+    let st_health = st.clone();
+    let names: Vec<String> = cfg
+        .declared_routes()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    // `#2643`: the health rows are rusqlite behind the store's mutex, so they go to the blocking
+    // pool like every other store read in this file — on a worker they head-of-line-block every
+    // other request, including the unauthenticated `/healthz` a supervisor polls.
+    let Some((base_facts, overlay_facts, healths)) = blocking(move || {
+        let layers = read_route_layers(&st_layers);
+        let healths: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| route_health_json(&st_health.store, name))
+            .collect();
+        (layers, healths)
+    })
+    .await
+    .map(|(layers, healths)| {
+        let (base_facts, overlay_facts) = layers;
+        (base_facts, overlay_facts, healths)
+    }) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the blocking pool did not take the read; try again",
@@ -7253,12 +7273,16 @@ async fn list_routes(State(st): State<Shared>) -> Response {
     let routes: Vec<serde_json::Value> = cfg
         .declared_routes()
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             // `#2608`: the breaker's state beside every route, so the page shows which one is
             // benched and for how long instead of leaving a person to guess at a silent skip.
             let mut row = route_row(&cfg, r, &base_facts, overlay_facts.as_ref());
             if let Some(obj) = row.as_object_mut() {
-                obj.insert("health".into(), route_health_json(&st.store, &r.name));
+                obj.insert(
+                    "health".into(),
+                    healths.get(i).cloned().unwrap_or(serde_json::Value::Null),
+                );
             }
             row
         })
@@ -7283,9 +7307,19 @@ async fn list_routes(State(st): State<Shared>) -> Response {
 async fn get_route_health(State(st): State<Shared>, Path(name): Path<String>) -> Response {
     // No config read: the health table is the store's, and a route that has no row still answers
     // `health: null` rather than 404 — the page asks about routes it just listed.
+    // `#2643`: read on the blocking pool, like every other store read here.
+    let store = st.store.clone();
+    let route = name.clone();
+    let Some(health) = blocking(move || route_health_json(&store, &route)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
     Json(json!({
         "route": name,
-        "health": route_health_json(&st.store, &name),
+        "health": health,
     }))
     .into_response()
 }
@@ -9041,10 +9075,17 @@ async fn decide_maintenance(
         .into_response();
     };
     let bin = maintenance::binary(&eclipse_core::config::process_env);
-    let turns = eclipse_core::session::held_locks(st.store.dir()).len();
-    let who = maintenance::Who::new(eclipse_core::commands::Front::Web)
-        .facts(env!("CARGO_PKG_VERSION"), turns);
-    let queued = blocking(move || maintenance::queue(&state, &bin, verb, &who)).await;
+    // `#2644`: `held_locks` is a readdir plus a non-blocking `flock` over `<sessions>/*.lock`, so
+    // it belongs on the blocking pool with the rest of the disk work — it ran one line above the
+    // `blocking(move || maintenance::queue(..))` that exists for exactly this reason.
+    let dir = st.store.dir().to_path_buf();
+    let queued = blocking(move || {
+        let turns = eclipse_core::session::held_locks(&dir).len();
+        let who = maintenance::Who::new(eclipse_core::commands::Front::Web)
+            .facts(env!("CARGO_PKG_VERSION"), turns);
+        maintenance::queue(&state, &bin, verb, &who)
+    })
+    .await;
     let text = match queued {
         Some(Ok(unit)) => format!(
             "queued as {unit} — {}",
@@ -13880,6 +13921,164 @@ mod tests {
         assert!(
             INDEX_HTML.contains("steer(words.typed, words.said, false);"),
             "the replay from `held` clears the box a newer draft may be in"
+        );
+    }
+
+    /// `#2679`: the pane's preview must not claim it is showing part of a file the server gave
+    /// whole. The route refuses a file over its cap outright, so a `>= 256 KiB` note was a
+    /// sentence about a cut that cannot happen — reachable only for a file of exactly 262144
+    /// bytes, where it told the person the pane was hiding the rest of a file it had just shown
+    /// in full. Truncation is the server's word now, not a byte count the page reasons about.
+    #[test]
+    fn a_preview_note_never_infers_truncation_from_a_byte_count() {
+        let page = include_str!("index.html");
+        assert!(
+            !page.contains("said.bytes >= 256 * 1024"),
+            "the page no longer guesses at truncation from a byte count"
+        );
+        assert!(
+            page.contains("if (said.truncated) note("),
+            "a partial answer is the server's statement, in a field it sets"
+        );
+    }
+
+    /// `#2678`: one clipboard path in the page, and a copy verb on the surfaces that had none.
+    ///
+    /// The fence had its own copy of the `navigator.clipboard` call with the http:// fallback,
+    /// `copyPath` had a second, and the session menu's `copy id` had neither — on a LAN origin it
+    /// answered `could not copy: TypeError`. One helper now, and the file card, a tool row and the
+    /// pane preview each carry a verb for the text they show.
+    #[test]
+    fn one_clipboard_helper_and_a_copy_verb_on_every_text_surface() {
+        let page = include_str!("index.html");
+        assert_eq!(
+            page.matches("navigator.clipboard.writeText(").count(),
+            1,
+            "the clipboard is written from one place only — a guard, not a call, is the other"
+        );
+        assert!(
+            page.contains("async function copyText(text)"),
+            "the helper is the one path, fallback included"
+        );
+        assert!(
+            page.contains("async function copyText(text)") && page.contains("execCommand('copy')"),
+            "and the plain-http fallback lives inside it"
+        );
+        // The three call sites that used to do their own thing go through it.
+        assert!(
+            page.contains("const ok = await copyText(text);"),
+            "the fence"
+        );
+        assert!(
+            page.contains("const ok = await copyText(id);"),
+            "the session menu"
+        );
+        assert!(
+            page.contains("copyText(path).then((ok) => say("),
+            "the pane's copy path"
+        );
+        // The card's verb list is preview, copy, download.
+        let card = page
+            .find("function fileBox(file, live)")
+            .expect("the delivered-file card");
+        let end = page[card..]
+            .find("function applyFile(")
+            .expect("the end of the card")
+            + card;
+        let body = &page[card..end];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("the card does not carry `{needle}`"))
+        };
+        assert!(
+            at("view.textContent = 'preview'") < at("copyVerb.textContent = 'copy'")
+                && at("copyVerb.textContent = 'copy'") < at("get.textContent = 'download'"),
+            "preview, copy, download — in that order"
+        );
+        assert!(
+            body.contains("box.appendChild(copyVerb);"),
+            "and the copy verb is actually drawn"
+        );
+        // A tool row carries one, labelled by what it copies.
+        assert!(
+            page.contains("bar.appendChild(copyButton(made.label,"),
+            "a tool row's copy control goes through the one helper"
+        );
+        assert!(
+            page.contains("label: 'copy output'")
+                && page.contains("shell: ['command', ['command', 'cmd']]"),
+            "the label names the text that is the call, not the JSON around it"
+        );
+        // The pane's preview header has the verb.
+        assert!(
+            page.contains(
+                "<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden>copy</button>"
+            ),
+            "the workspace preview's header carries the copy verb"
+        );
+    }
+
+    /// `#2668`, `#2669`, `#2670`, `#2671`: four defects in the page's own plumbing, each an
+    /// assertion the page can keep because the shape it must have is a sentence in the file.
+    #[test]
+    fn the_pages_write_and_replay_paths_keep_their_own_rules() {
+        let page = include_str!("index.html");
+
+        // `#2668`: the route-health reset went out as a raw `fetch` with no CSRF header.
+        assert!(
+            page.contains("await write('DELETE', '/api/routes/' + encodeURIComponent(route.name) + '/health')"),
+            "the reset-health DELETE goes through the one CSRF-carrying helper"
+        );
+        assert!(
+            !page.contains("'/api/routes/' + encodeURIComponent(route.name) + '/health', {\n            method: 'DELETE',"),
+            "and not as a raw fetch beside it"
+        );
+
+        // `#2669`: a pick must take the hop mark off, and the row's `served` record with it.
+        let set_target = page
+            .find("function setModelTarget(model, route) {")
+            .expect("setModelTarget");
+        let end = page[set_target..].find("\n  }").expect("its end") + set_target;
+        assert!(
+            page[set_target..end].contains("delete row.dataset.served;"),
+            "the pick clears the row's served record, or paintModel puts the mark back"
+        );
+        let pick = page
+            .find("async function pickModel(name, route) {")
+            .expect("pickModel");
+        let pick_end = page[pick..].find("\n  }").expect("its end") + pick;
+        assert!(
+            page[pick..pick_end].contains("setModelTarget(target.model, target.route);"),
+            "and the picker path goes through it rather than repainting the label alone"
+        );
+
+        // `#2670`: a tool result whose call is on another page is held, never dropped.
+        assert!(
+            page.contains("const pendingToolResults = new Map();"),
+            "results are buffered by tool_call_id"
+        );
+        assert!(
+            page.contains("pendingToolResults.set(m.tool_call_id, m);"),
+            "the in-order-miss path holds the result"
+        );
+        assert!(
+            page.contains("const waiting = pendingToolResults.get(c.id);"),
+            "and the call's own arrival attaches it"
+        );
+        assert!(
+            page.contains("pendingToolResults.clear();"),
+            "a session change drops what the last one held"
+        );
+
+        // `#2671`: draining the queue must not destroy a draft typed during the run.
+        let drain = page
+            .find("function drainTurnQueue() {")
+            .expect("drainTurnQueue");
+        let drain_end = page[drain..].find("\n  }").expect("its end") + drain;
+        let body = &page[drain..drain_end];
+        assert!(
+            body.contains("const held = {") && body.contains("input.value = held.text;"),
+            "the draft on screen is set aside and put back"
         );
     }
 

@@ -433,6 +433,15 @@ impl crate::tools::Approver for Recorded<'_> {
     async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
         self.inner.ask(asked).await
     }
+
+    /// `#2620`: the same omission one layer down — a resumed `sudo` could not reach the person in
+    /// front of the live gate, because `Approver::ask_secret`'s default refusal was inherited.
+    async fn ask_secret(
+        &self,
+        asked: &crate::question::SecretAsked,
+    ) -> crate::question::SecretAnswer {
+        self.inner.ask_secret(asked).await
+    }
 }
 
 #[cfg(test)]

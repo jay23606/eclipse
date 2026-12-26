@@ -865,6 +865,20 @@
     border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
     font:11px/1.55 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); }
   details.tool .preview .note { color:var(--dim); font:11px ui-monospace, monospace; }
+  /* `#2678`: a tool row's copy control, on its own bar inside the row's body — the same quiet
+     glyph-plus-label as a code fence's, so a row's body has one place to copy from. */
+  details.tool .copybar { display:flex; align-items:center; gap:8px; padding:0 12px 8px; }
+  details.tool .copybar[hidden] { display:none; }
+  details.tool .copybar .copy { background:transparent; border:1px solid var(--line);
+    border-radius:4px; padding:1px 6px; color:var(--dim);
+    font:11px ui-monospace, monospace; cursor:pointer; }
+  details.tool .copybar .copy:hover { color:var(--accent); border-color:var(--accent); }
+  details.tool .copybar .note { color:var(--faint); font:11px ui-monospace, monospace; }
+  #filepreview .pvhead .verb { background:transparent; border:1px solid var(--line);
+    border-radius:4px; padding:1px 6px; color:var(--dim);
+    font:11px ui-monospace, monospace; cursor:pointer; }
+  #filepreview .pvhead .verb:hover { color:var(--accent); border-color:var(--accent); }
+  #filepreview .pvhead .verb[hidden] { display:none; }
   /* `#901`: an answer the server parsed is drawn, not printed. `.md` turns the bubble into a
      column of rows so a fenced block can be a framed block; the pre-wrap rule above stays for
      any bubble with no spans, because a surface that cannot draw one must still show the text. */
@@ -1836,6 +1850,7 @@
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
   <div id="filepreview" hidden>
     <div class="pvhead"><span id="pvname"></span>
+      <button id="pvcopy" class="verb" type="button" hidden>copy</button>
       <button id="pvclose" class="x" type="button" aria-label="close the preview">&#10005;</button></div>
     <div id="pvbody"></div>
   </div>
@@ -2509,6 +2524,15 @@
       el.append(body);
     }
     recordOutcome(el, c.callId, c.state || 'running');
+    // `#2678`: a copy control in the row's own body, labelled by what it copies. The label names
+    // the text that *is* the call rather than the JSON around it: the output when there is one,
+    // else the argument that defines the call. `copyControl` re-labels itself when a later event
+    // gives the row a better payload, and `copyPayload` is the one place that decides.
+    const copy = document.createElement('div');
+    copy.className = 'copybar';
+    copy.hidden = hidden;
+    el.append(copy);
+    registerCopy(el, c);
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
     // identical calls are two facts, and each keeps its own verdict.
@@ -2611,6 +2635,99 @@
   // The body slot one result owns. A row drawn for one call has a single slot of each kind, as it
   // always did; a collapsed row grows one per call, so a second result adds to the row instead of
   // replacing what the first one said.
+  // `#2678`: what a tool row copies, and the button that copies it.
+  //
+  // The payload is the text that *is* the call — the output when there is one, else the argument
+  // that defines it — never the raw arguments JSON around it, and never the painted clamp: a diff
+  // past `DIFF_ROWS` or a file preview past its cap copies whole, or says what it left out.
+  //
+  // A row is built from its call (`c.name`, `c.args` as the JSON the server sent) and filled in by
+  // later events: `attachOutput` adds `.out`, `applyChange` adds `.diff` and a `.preview` may stand
+  // for a write. So the payload is computed at click time from the row itself, and the label is
+  // refreshed whenever the row gains a body.
+  const COPY_ARGUMENT = {
+    shell: ['command', ['command', 'cmd']],
+    bash: ['command', ['command', 'cmd']],
+    fetch: ['url', ['url']],
+    web_search: ['results', ['results']],
+    read_file: ['path', ['path', 'file']],
+    write_file: ['content', ['content']],
+    edit_file: ['content', ['new_str', 'new_string', 'content']],
+    view_image: ['path', ['path', 'file']],
+    transcribe: ['path', ['path', 'file']],
+  };
+
+  function copyPayload(el) {
+    const out = el.querySelector('.out');
+    if (out && out.textContent.trim()) {
+      return { label: 'copy output', text: out.textContent };
+    }
+    const diff = el.querySelector('.diff');
+    if (diff) {
+      const rows = [...diff.querySelectorAll('.row')].map(r => r.textContent).join('\n');
+      // `#2678`: the page holds at most `DIFF_ROWS` rows, so the copy carries what is painted and
+      // says so — a button that copies a slice of a result without a word is worse than none. The
+      // whole file is on the card's own `copy`, which reads it from the server.
+      const more = diff.querySelector('.more');
+      return {
+        label: more ? 'copy diff' : 'copy file',
+        text: rows,
+        note: more ? 'this page drew only the first ' + DIFF_ROWS + ' rows' : '',
+      };
+    }
+    const pre = el.querySelector('.preview pre');
+    if (pre && pre.textContent.trim()) {
+      return { label: 'copy content', text: pre.textContent };
+    }
+    const name = el.dataset.name || '';
+    let args = {};
+    try { args = JSON.parse(el.dataset.args || '{}') || {}; } catch (e) { args = {}; }
+    const rule = COPY_ARGUMENT[name];
+    if (rule) {
+      const [label, keys] = rule;
+      for (const key of keys) {
+        const v = args[key];
+        if (typeof v === 'string' && v.trim()) {
+          // A search row with hits copies the hits, as blocks, rather than the query that found
+          // them: the hits are the answer, the query is the question.
+          if (label === 'results' && Array.isArray(args.results) && args.results.length) {
+            const text = args.results.map(x => [x.title, x.url, x.snippet].filter(Boolean).join('\n'))
+              .join('\n\n');
+            if (text.trim()) return { label: 'copy results', text };
+          }
+          return { label: 'copy ' + label, text: v };
+        }
+      }
+    }
+    const shown = el.querySelector('summary .cmd');
+    if (shown && shown.textContent.trim()) {
+      return { label: 'copy', text: shown.textContent };
+    }
+    return { label: 'copy', text: name };
+  }
+
+  function registerCopy(el, c) {
+    const bar = el.querySelector('.copybar');
+    if (!bar) return;
+    bar.textContent = '';
+    const made = copyPayload(el);
+    bar.appendChild(copyButton(made.label, () => copyPayload(el).text, 'copy'));
+    if (made.note) {
+      const note = document.createElement('span');
+      note.className = 'note';
+      note.textContent = made.note;
+      bar.appendChild(note);
+    }
+    bar.hidden = !(made.text && made.text.length);
+  }
+
+  /// Refresh the copy control of every row a later event just filled in. A row's payload is read
+  /// from the row itself, so this only has to put a fresh label on the button.
+  function refreshCopy(el) {
+    if (!el || !el.querySelector('.copybar')) return;
+    registerCopy(el, null);
+  }
+
   function bodySlot(el, id, cls) {
     const slots = [...el.querySelectorAll('.' + cls)];
     if (rowIds(el).length <= 1 || !id) return slots[0] || null;
@@ -2646,6 +2763,9 @@
     if (!el || text == null) return;
     const out = bodySlot(el, id, 'out') || newSlot(el, id, 'out', 'output');
     out.textContent = text;
+    // `#2678`: the row now has an output, so its copy control copies that (`copy output`) rather
+    // than the argument it was labelled with when the call was drawn.
+    refreshCopy(el);
   }
 
   // An edit is the one call that draws more than its row (`#656`). The rows are parsed once in
@@ -2693,6 +2813,9 @@
       more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
       box.appendChild(more);
     }
+    // `#2678`: the row now holds a diff, so its copy control copies the diff (`copy diff` when the
+    // page clamped it, `copy file` when it drew all of it).
+    refreshCopy(el);
     // `#2231`: `full` opens every card and keeps it open (`#1626`), so a diff must not fold the
     // ones before it. `hidden` draws no card at all, so there is nothing here to open either.
     if (toolMode === 'full') { el.open = true; syncCaret(el); }
@@ -2839,6 +2962,60 @@
   // list is exactly how a name becomes an audio file in the tree and a plain one in a call card.
   window.eclipseMediaKind = mediaKind;
 
+  // ---- `#2678`: one clipboard path, for every surface that copies something ---------------------
+  //
+  // Three copies of the same work existed: the code fence's `copy` button, `copyPath` in the
+  // workspace pane, and the session menu's `copy id` — and the third had no fallback at all, so on
+  // a plain-`http` origin (a LAN name, where `navigator.clipboard` does not exist) it answered
+  // `could not copy: TypeError` while its neighbours worked. One helper, one fallback, one label
+  // rule — published on `window` because the pane is the other script block and cannot see this
+  // closure, the same bargain `eclipseMediaKind` above strikes.
+  //
+  // `copyText` answers whether the write actually landed: `copied` may be printed only on `true`,
+  // and `no clipboard` is what a click says when neither path worked.
+  window.eclipseCopyText = copyText;
+  window.eclipseCopyButton = copyButton;
+
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall through */ }
+    }
+    // `navigator.clipboard` is absent outside a secure context — an http:// origin on the LAN has
+    // none — so the hidden-textarea route is the fallback, and it is the only one there is.
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // A button whose whole job is one text: it says `copied` only after the write landed and
+  // `no clipboard` when neither path worked, then goes back to the label the surface gave it
+  // (`copy`, `copy output`, `copy path`) — so one helper carries every row without knowing what
+  // any of them is.
+  function copyButton(label, payload, cls) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = cls || 'copy';
+    btn.textContent = label;
+    btn.setAttribute('aria-label', label);
+    btn.addEventListener('click', async () => {
+      const ok = await copyText(typeof payload === 'function' ? await payload() : payload);
+      btn.textContent = ok ? 'copied' : 'no clipboard';
+      setTimeout(() => { btn.textContent = label; }, 1200);
+    });
+    return btn;
+  }
+
   function isTtsOutput(file) {
     const base = String(file || '').split(/[\\/]/).pop() || '';
     return /^speech-[^/]*\.(mp3|wav)$/i.test(base);
@@ -2934,6 +3111,30 @@
         });
     });
 
+    // `#2678`: the card's third verb. The whole file — not the preview's painted text — and a file
+    // the server refuses says why instead of copying nothing quietly. `read-text` refuses over
+    // `TEXT_CAP` naming the size, so a refusal is the answer worth showing.
+    const copyVerb = document.createElement('button');
+    copyVerb.type = 'button';
+    copyVerb.className = 'verb';
+    copyVerb.textContent = 'copy';
+    copyVerb.setAttribute('aria-label', 'copy ' + file);
+    copyVerb.addEventListener('click', async () => {
+      let ok = false, said = '';
+      try {
+        const r = await fetch('/api/fs/read-text?path=' + encodeURIComponent(file),
+          { credentials: 'same-origin' });
+        const body = await r.json().catch(() => null);
+        if (!r.ok || !body) said = (body && body.error) || ('could not read it (' + r.status + ')');
+        else if (body.binary) said = 'binary — download it to look';
+        else ok = await copyText(body.text);
+      } catch (e) {
+        said = 'the dashboard did not answer';
+      }
+      copyVerb.textContent = ok ? 'copied' : (said || 'no clipboard');
+      setTimeout(() => { copyVerb.textContent = 'copy'; }, ok ? 1200 : 2600);
+    });
+
     // `#944` fixed the tree's download and left this one: a plain anchor saved the server's
     // `{"error": …}` body under the file's name when the path was refused (`#1006`). The bytes are
     // fetched first and handed over only on a 2xx.
@@ -2962,6 +3163,7 @@
     });
 
     box.appendChild(view);
+    box.appendChild(copyVerb);
     box.appendChild(get);
     box.appendChild(sheet);
     return box;
@@ -3040,23 +3242,10 @@
       // block from both buttons (#916).
       copy.addEventListener('click', async () => {
         const text = pre.textContent.replace(/\n$/, '');
-        let ok = false;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = false; }
-        }
-        if (!ok) {
-          // `navigator.clipboard` is absent outside a secure context — an http:// origin on
-          // the LAN has none — so fall back to a hidden textarea and the legacy command.
-          const ta = document.createElement('textarea');
-          ta.value = text;
-          ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-          ta.remove();
-        }
+        // `#2678`: one clipboard path in the page — this button, the file card, the tool rows, the
+        // pane and the session menu all go through `copyText`, so the http:// fallback and the
+        // label rule cannot drift apart again.
+        const ok = await copyText(text);
         // The label tells the truth: "copied" only once the write actually landed.
         copy.textContent = ok ? 'copied' : 'no clipboard';
         setTimeout(() => { copy.textContent = 'copy'; }, 1200);
@@ -3943,6 +4132,22 @@
   let tailSeq = -1;           // the last store row drawn from it (-1: nothing yet)
   let tailCount = 0;          // the store's row count for this pane (newest row number + 1)
   const callRows = new Map(); // call id -> {row, seq}, so a resent call updates instead of doubling
+
+  // `#2670`: tool results whose call row has not been drawn yet — the `?limit=` page boundary
+  // splits a message carrying `tool_calls` from the `tool` message that answers it, and replay
+  // reaches the result first. Held by `tool_call_id`; the call's own arrival attaches it.
+  const pendingToolResults = new Map();
+
+  // One place that attaches a stored `tool` message to its call row, so the in-order path and the
+  // out-of-order one cannot drift apart.
+  function applyToolResult(row, m) {
+    if (!row || bodySlot(row, m.tool_call_id, 'diff')) return;
+    attachOutput(row, m.content, m.tool_call_id);
+    // `#2146`: a write whose before-state nobody kept shows its preview and says so, rather
+    // than borrowing the diff's authority for a claim it cannot make (`#1611`). Live draws
+    // that sentence with the result; replay drew the same box without it.
+    if (row.dataset.name === 'write_file') notePreview(row);
+  }
   // `#2525`: a big transcript opens at its last page, not from the top of the store. The pane
   // draws the newest `SESSION_PAGE_ROWS` rows, says whether the store has rows older than the
   // oldest one drawn, and asks for the page above them when the reader nears the top (the same
@@ -4005,16 +4210,25 @@
       if (info.change) applyChange(row, info.change, c.id);
       if (info.file) applyFile(row, info.file);
       callRows.set(c.id, { row, seq: m.seq || 0 });
+      // `#2670`: a result that arrived before this call — an older page drawn later by
+      // `loadOlder`, or a page boundary that split the pair — attaches now, and leaves the map.
+      const waiting = pendingToolResults.get(c.id);
+      if (waiting) {
+        pendingToolResults.delete(c.id);
+        applyToolResult(row, waiting);
+      }
     });
     if (m.role === 'tool') {
       const known = callRows.get(m.tool_call_id);
       const row = known && known.row;
-      if (row && !bodySlot(row, m.tool_call_id, 'diff')) {
-        attachOutput(row, m.content, m.tool_call_id);
-        // `#2146`: a write whose before-state nobody kept shows its preview and says so, rather
-        // than borrowing the diff's authority for a claim it cannot make (`#1611`). Live draws
-        // that sentence with the result; replay drew the same box without it.
-        if (row.dataset.name === 'write_file') notePreview(row);
+      if (row) {
+        applyToolResult(row, m);
+      } else {
+        // `#2670`: the call this result answers is on an older page — the `?limit=` cutoff in
+        // `loadSession` splits a message carrying `tool_calls` from the `tool` message after it.
+        // Dropping the result here left the card permanently blank when `loadOlder()` later drew
+        // the call. Hold it by id and let the call's own arrival attach it.
+        pendingToolResults.set(m.tool_call_id, m);
       }
       return;
     }
@@ -4201,6 +4415,8 @@
     // to the call above it, so it goes behind that row. A turn with three calls is three lines,
     // which is what the terminal prints and what this page is now matching.
     callRows.clear();
+    // `#2670`: and the results held for a call no page has drawn yet belong to the last session.
+    pendingToolResults.clear();
     let oldest = null;
     for (const m of rows) {
       // A newer click can land mid-replay, which is the whole window a long transcript gives it:
@@ -4269,8 +4485,10 @@
     const act = btn.dataset.act;
     // Copy is the only one that changes nothing, so it needs no token and no reload.
     if (act === 'copy') {
-      try { await navigator.clipboard.writeText(id); status.textContent = 'copied ' + id; }
-      catch (err) { status.textContent = 'could not copy: ' + err; }
+      // `#2678`: through the one helper — this was the surface with no http:// fallback at all,
+      // so on a LAN name it answered `could not copy: TypeError` while its neighbours worked.
+      const ok = await copyText(id);
+      status.textContent = ok ? 'copied ' + id : 'no clipboard';
       return;
     }
     if (act === 'rename') {
@@ -4543,7 +4761,10 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
       const target = { route: data.route || 'default', model: data.model || '' };
-      modelLabel.textContent = modelText(target.model || target.route, target.route);
+      // `#2669`: through `setModelTarget`, which is the one place a pick takes the hop mark and
+      // the fallback tooltip off the pill — this path repainted the label and left the mark, so
+      // a pick after a hopped turn kept saying the old fallback had answered.
+      setModelTarget(target.model, target.route);
       // `#2504`: the row the sidebar holds carries the pin the pill is repainted from — without
       // this, the next repaint (opening the session again, a tick that rebuilds the list) would
       // put the lane default back over the pick. `#2513`: the answer's `target` is the resolved
@@ -5214,7 +5435,15 @@
     modelLabel.title = MODEL_TITLE;
     modelLabel.textContent = modelText(model || route, route);
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
-    if (row) row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
+    if (row) {
+      row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
+      // `#2669`: the same pick takes the hop mark off, as the doc above promises. `paintModel`
+      // only removes the mark when `served.hopped` is false, and `dataset.served` is the row's
+      // record of the *last recorded turn* — a pick does not rewrite that, so the mark came back
+      // on the next repaint (opening the session again, a list tick) and pointed at the fallback
+      // the pick was meant to supersede.
+      delete row.dataset.served;
+    }
   }
 
   // `#2504`, `#2513`: what the pill in the stats row says — the model the *next turn* uses. The
@@ -5904,9 +6133,10 @@
       resetBtn.addEventListener('click', async () => {
         resetBtn.disabled = true;
         try {
-          const r = await fetch('/api/routes/' + encodeURIComponent(route.name) + '/health', {
-            method: 'DELETE',
-          });
+          // `#2668`: through `write`, like every other mutating call in this page — a raw `fetch`
+          // here went out with no `X-Eclipse-CSRF` header, so an embedded pane (`Origin: null`)
+          // got the request refused and the breaker never cleared.
+          const r = await write('DELETE', '/api/routes/' + encodeURIComponent(route.name) + '/health');
           if (r.status === 401) return location.reload();
           if (!r.ok) {
             const data = await r.json().catch(() => ({}));
@@ -7775,6 +8005,15 @@
     const entry = list.shift();
     if (list.length) turnQueues.set(key, list); else turnQueues.delete(key);
     persistTurnQueue(sessionId);
+    // `#2671`: the person may have typed or attached a new draft while the run was in flight. The
+    // queued turn borrows the composer to go out through `submit()`; whatever was on screen is
+    // put aside first and put back the moment `submit()` has claimed the queued payload — a
+    // drain that blanked `input.value`, `pastes` and `attached` lost an unsent draft silently.
+    const held = {
+      text: input.value,
+      attached: attached.slice(),
+      pastes: pastes.slice(),
+    };
     input.value = entry.text || '';
     pastes.length = 0;
     renderPastes();
@@ -7784,7 +8023,21 @@
     sizeComposer();
     paintTurnQueue(sessionId);
     drainingQueue = true;
-    Promise.resolve(submit()).finally(() => { drainingQueue = false; });
+    Promise.resolve(submit()).finally(() => {
+      drainingQueue = false;
+      // Only if the queued turn actually went out; `submit` empties the composer on success, so
+      // a draft that is still sitting there is the held one's, not the submission's.
+      if (!input.value.trim() && !attached.length) {
+        input.value = held.text;
+        attached.length = 0;
+        attached.push(...held.attached);
+        pastes.length = 0;
+        pastes.push(...held.pastes);
+        renderAttached();
+        renderPastes();
+        sizeComposer();
+      }
+    });
   }
 
   const attached = [];
@@ -10843,6 +11096,7 @@
   const previewBox = document.getElementById('filepreview');
   const previewName = document.getElementById('pvname');
   const previewBody = document.getElementById('pvbody');
+  const paneCopy = document.getElementById('pvcopy');
   // `#1350`: what kind of thing a row is. The three media kinds come from the same map the call
   // cards classify with — `window.eclipseMediaKind`, published by the page's first script block,
   // because this pane is the second one and cannot see that closure. A build that served only one
@@ -11165,26 +11419,16 @@
   // its path, or — only where `[web] files_write` is on — move it to the trash. Nothing here writes
   // directly: the two write verbs go through `POST /api/fs/put|remove`, which check the key and the
   // CSRF header again.
+  // `#2678`: the clipboard helper lives in the page's first script block (see `copyText` and
+  // `eclipseCopyButton` there) because two IIFEs draw this page and the fence, the tool rows and
+  // the session menu are in the first one. This pane reaches it the same way it reaches
+  // `eclipseMediaKind`: through the one published name.
+  const copyText = window.eclipseCopyText;
+  const copyButton = window.eclipseCopyButton;
+
   function copyPath(dir, name) {
     const path = join(dir, name);
-    const said = () => { say('copied ' + path); };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(path).then(said, () => say('could not reach the clipboard'));
-      return;
-    }
-    // A pane served over plain http on a LAN name has no `navigator.clipboard`: the older selection
-    // API is the fallback, and a path in a prompt is the last resort rather than a dead button.
-    try {
-      const box = document.createElement('textarea');
-      box.value = path;
-      document.body.appendChild(box);
-      box.select();
-      document.execCommand('copy');
-      box.remove();
-      said();
-    } catch (e) {
-      window.prompt('copy this path', path);
-    }
+    copyText(path).then((ok) => say(ok ? ('copied ' + path) : 'no clipboard — select the path by hand'));
   }
 
   function previewClose() {
@@ -11198,6 +11442,13 @@
     if (!previewBox || !previewBody) { download(path, name); return; }
     previewName.textContent = name;
     previewBody.textContent = '';
+    // `#2678`: the header's copy verb follows what the pane is showing — hidden until there is
+    // text, and carrying the whole file rather than the painted `<pre>`, which is capped.
+    if (paneCopy) {
+      paneCopy.hidden = true;
+      paneCopy.textContent = 'copy';
+      paneCopy.onclick = null;
+    }
     previewBox.hidden = false;
     const url = '/api/fs/download?path=' + encodeURIComponent(path);
     if (kind === 'image') {
@@ -11235,7 +11486,22 @@
     const pre = document.createElement('pre');
     pre.textContent = said.text;
     previewBody.appendChild(pre);
-    if (said.bytes >= 256 * 1024) note('the preview reads the first 256 KiB of ' + bytes(said.bytes));
+    // `#2679`: truncation is never inferred here from a byte count. The route refuses a file over
+    // its cap outright (`fs.rs` `text_of`), so a `>= 256 KiB` note fired only on a file of exactly
+    // 262144 bytes — claiming the pane was showing less than it had just shown in full. If the
+    // route ever answers partial text it says so, in the `truncated` field the listing already
+    // uses for the same job.
+    if (said.truncated) note('the preview shows part of ' + bytes(said.bytes));
+    // `#2678`: a text file gets the pane's copy verb, and it copies the text the server gave —
+    // whole, because `read-text` refuses a file over its cap rather than truncating it.
+    if (paneCopy) {
+      paneCopy.hidden = false;
+      paneCopy.onclick = async () => {
+        const ok = await copyText(said.text);
+        paneCopy.textContent = ok ? 'copied' : 'no clipboard';
+        setTimeout(() => { paneCopy.textContent = 'copy'; }, 1200);
+      };
+    }
   }
 
   async function removeEntry(path, name, kind, li) {

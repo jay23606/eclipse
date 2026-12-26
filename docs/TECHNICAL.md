@@ -1133,7 +1133,11 @@ TTY-gated: it is a fact about the answer, and stderr keeps stdout pipeable); the
 same and stores the hops in `Status::last_hops`; the full-screen interface receives
 `UiEvent::Routed` before `Done`. `eclipse models` asks `Agent::list_models`, which goes to the
 selected route's `base_url`. `config show` prints `# routes:` comment lines from `chain()`
-above the redacted TOML. The dashboard shows the first route's model name only.
+above the redacted TOML. `#2667`: the dashboard does not show only the first route's model — it
+reads `GET /api/routes`, which answers every declared route with its own model, role assignments
+and breaker state, and `GET /api/models` answers the *target* of the next turn for the session it
+was asked about (`Agent::session_target`: the session's pin, else the lane's pick, else the chain
+head), so a pinned session shows the model it will actually be served by.
 
 ## Auxiliary tasks and the role table
 
@@ -5158,8 +5162,10 @@ mitigated and not tested.
 - **Allowlist** (`tools.shell_allowlist`): the command is rejected if it contains any of
   `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token
   must equal an allowlist entry exactly and the program is executed **directly** (no
-  shell, resolved through `PATH`). Arguments are unrestricted, so an allowlisted program
-  such as `git` or `find` may still do things you did not intend. `#2609`: an entry that names a
+  shell, resolved through `PATH`). Arguments are unrestricted, and `#2665`/`#2676`: `git` and `find`
+  are not allowed entries at all — `git` runs hooks or script files from the tree
+  (`Refusal::RunsHooks`) and `find` runs its arguments, or a flag's value, as a command
+  (`Refusal::Launcher`), so `#2609` refuses both **at load**. An entry that names a
   program whose flags are a command — an interpreter (`python3`), a launcher (`env`, `xargs`,
   `find`, `sudo`), a package manager (`npm`, `cargo`), a hook runner or a destructive tool — is
   **refused at load** by `tools_allowlist::check_list`. Nothing inspects the arguments: this is
@@ -6057,7 +6063,8 @@ The profile and config compared against this session's are the unit's own `Envir
 `gateway_cli::unit_path` so `install`, `start` and this verb cannot look in three places. `probe`
 takes the `EnvFn` it is given — a probe reading the process's real `HOME` would report this
 machine's install beside a scratch config. `/platforms` is the same report plus `PLATFORMS`, an
-empty const of `Platform` rows: there is no messaging front end, so the honest answer is the shape
+empty const of `Platform` rows (`#2677`: the gateway does attach a Telegram lane — `[[bot]]` with
+`adapter = "telegram"` — but the table does not count it yet), so the honest answer is the shape
 one would have. Nothing here writes a file or opens a store.
 
 **Reasoning effort** (`crates/eclipse-core/src/reasoning.rs`, #227) splits into the ladder and the
@@ -6295,7 +6302,10 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/fs/list?path=.` | login | `#810`: one directory level of the workspace — `{path, entries:[{name, kind, size}], more, truncated}`, `kind` one of `dir`/`file`/`link`, directories first then names, capped at 500 with `more` counting what was left out. `.env` and its variants are absent, and so is every path under `[tools] shell_isolate_hide` |
 | `GET /api/fs/read-text?path=…` | login | a bounded preview: `{path, binary, bytes, text}`. Binary is answered as `binary: true` with no `text`, never as mojibake or a 500; a file over 256 KiB is refused naming its size |
 | `GET /api/fs/download?path=…` | login | the bytes as `Content-Disposition: attachment` with both `filename` (ASCII, punctuation neutralised) and `filename*=UTF-8''…` (RFC 5987), `text/plain; charset=utf-8` only for a known text extension and `application/octet-stream` otherwise, plus `X-Content-Type-Options: nosniff`. Over 64 MiB is refused naming the size |
-| (all three) | — | every path resolves through `eclipse_core::tools::confine` — the function `read_file`, `write_file` and `patch` already use — so `..`, an absolute path outside the root, and a symlink that leaves it are one refusal shape: **400** with the sentence. Hidden roots are compared after resolution, so a symlink pointing at `~/.ssh` is refused like the path itself |
+| `GET /api/fs/stream?path=…` | login | `#1033`: the same bytes inline, for a media element — an audio player or a video seeks, and seeking is a `Range` request, which `download`'s `Content-Disposition: attachment` answer cannot satisfy. A regular file only, resolved through the same `confine`; the `Range` header is honoured |
+| `POST /api/fs/put?path=…` | login + CSRF | `#1350`: the pane's upload, only with `[web] files_write`. `0600`, refusing a symlink at the target rather than writing through it, refusing a `.git` component (`.git/config`, `.git/hooks/*` are the repository's own metadata, `#2645`), a secret file and a hidden root — the reader's refusals applied to the one route that can write |
+| `POST /api/fs/remove?path=…` | login + CSRF | `#1350`: move to `<state>/trash/…`, never unlink, so a misclick costs a move rather than a file; a directory goes only when the request says how many entries the page saw (`entries`) and the count matches. Symlink, `.git`, secret-file and hidden-root refusals as above |
+| (all six) | — | every path resolves through `eclipse_core::tools::confine` — the function `read_file`, `write_file` and `patch` already use — so `..`, an absolute path outside the root, and a symlink that leaves it are one refusal shape: **400** with the sentence. Hidden roots are compared after resolution, so a symlink pointing at `~/.ssh` is refused like the path itself. `confine` is the rule the page shares with the tools; it is not the whole rule for a write, which is why the two write routes carry the refusals in their own rows |
 | `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list_all()`, pinned-first — the same call the sidebar draws, `#1524`) |
 | `GET /api/models` | login | `{model, route, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` and `route` are the target of the next turn from `Agent::session_target`, answered for `?session=<id>` when given (pin, else lane pick, else chain head) and for the lane otherwise (`#2513`), `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
 | `GET /api/providers` | login | `{providers: [{name, base_url, lanes, reachable}], current}` — `Agent::providers()`, i.e. `router::providers()` over `route_infos()`: one row per distinct `base_url`, named for the route a person wrote down (`default` when it is there), with every route on that address under `lanes`; `current` is `Agent::session_target(?session)`'s route — the session's pin, else the lane's pick, else the first route (`#2513`), never a model name two lanes could serve; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this, asks with the open session's id, and its pick posts `{model, route, session}` to `POST /api/model` (#718) |

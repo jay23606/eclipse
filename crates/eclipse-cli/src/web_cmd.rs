@@ -55,6 +55,11 @@ pub fn passwd(
             typed.trim().to_string()
         }
     };
+    // `#2653`: the empty-name check lived only in the interactive arm, so `web passwd --user ""`
+    // wrote `ECLIPSE_WEB_USER=` and left the dashboard with no username at all.
+    if user.trim().is_empty() {
+        bail!("a username is required: it is half of the sign-in");
+    }
     // A name with a space or a `#` would need quoting in `.env`, and getting that wrong turns a
     // working login into a file that silently says something else. Refused, with the reason — and
     // with the offending *character*, never the value: this arm is reachable by something that was

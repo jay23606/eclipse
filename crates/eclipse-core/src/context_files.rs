@@ -818,7 +818,9 @@ fn row_from(
     let canonical = canonical_or(&path);
     let (text, error) = read_row_text(&canonical);
     let chars = text.chars().count();
-    let kept = layer.map_or(chars, |l| l.chars);
+    // `#2661`: a layer `apply_total` dropped is *gone* from the context, so `layer` is `None` —
+    // and reporting the whole file as kept drew a file that contributes nothing as untruncated.
+    let kept = layer.map_or(0, |l| l.chars);
     Editable {
         which,
         position: position_of(&canonical),

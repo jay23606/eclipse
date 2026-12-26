@@ -419,8 +419,8 @@ pub fn platforms(snapshot: &Snapshot, here: Option<&Where>) -> String {
     if PLATFORMS.is_empty() {
         out.push_str("platforms: none configured\n");
         out.push_str(
-            "  the gateway carries the dashboard API and the scheduler; no messaging front end is \
-             attached to it\n",
+            "  the gateway carries the dashboard API and the scheduler; `#2677` a Telegram bot lane \
+             is spawned from `[[bot]]` but it is not counted here yet\n",
         );
         out.push_str(
             "  a platform would be one row here: name · transport · state · requests carried\n",
@@ -1015,7 +1015,14 @@ mod tests {
         let said = platforms(&snapshot, None);
         assert!(said.starts_with("gateway:"), "{said}");
         assert!(said.contains("platforms: none configured"), "{said}");
-        assert!(said.contains("no messaging front end"), "{said}");
+        // `#2677`: the sentence under it said there is no messaging front end at all, which the
+        // Telegram lane in `eclipse-gateway` contradicts. It now says what is missing: the table
+        // does not count it yet.
+        assert!(said.contains("Telegram"), "{said}");
+        assert!(
+            !said.contains("no messaging front end"),
+            "the gateway does attach a messaging lane: {said}"
+        );
         assert!(
             said.contains("name · transport · state · requests carried"),
             "the columns are named rather than promised: {said}"

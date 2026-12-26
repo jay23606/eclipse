@@ -179,12 +179,18 @@ async fn fixture() -> Fixture {
 #[tokio::test]
 async fn a_camera_sized_picture_runs_and_the_original_stays_whole() {
     // A machine with none of the three resizers cannot derive the copy, and the refusal that
-    // follows is the store's own test. CI has none of them; this box has two. Skipping is loud,
-    // so a green run says which way it went (the `lsp_client.rs` convention).
+    // follows is the store's own test.
+    //
+    // `#2672`: the skip is loud, and libtest captures a passing test's output — so `eprintln!`
+    // said nothing and a green run looked identical either way. The notice goes to stdout and is
+    // read with `--nocapture` (`cargo test -- --nocapture`, which is what the docs now say), and
+    // the reason is printed in one line. `CI has none of the three`, so this test genuinely runs
+    // nothing there: panicking on the skip would make the gate red for a box that cannot run it.
     if eclipse_core::attachments::Helper::probe().is_none() {
-        eprintln!(
+        println!(
             "skipped: a_camera_sized_picture_runs_and_the_original_stays_whole — no image \
-             resizer (magick, convert, Pillow or ffmpeg) on PATH"
+             resizer (magick, convert, Pillow or ffmpeg) on PATH; \
+             run with `--nocapture` to see this line"
         );
         return;
     }

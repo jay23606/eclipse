@@ -49,13 +49,62 @@ fn the_interface_never_asks_for_the_pointer_or_touches_a_clipboard() {
     for path in files {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("could not read {}: {why}", path.display()));
+        // `#2664`: the scan reads the source *without its comments*. This file's own `//!` and the
+        // doc comment on `FORBIDDEN` promise that prose explaining the choice is not the thing
+        // forbidden — and a `//` comment naming `osc52` to say why it is not used is that promise
+        // being kept, not broken. Matching raw text made both doc comments false.
+        let code = without_comments(&text);
         for forbidden in FORBIDDEN {
             assert!(
-                !text.contains(forbidden),
+                !code.contains(forbidden),
                 "{} still mentions {forbidden:?}: the terminal owns the selection, its own menu \
                  and its own clipboard, and asking for any of them takes them back",
                 path.display()
             );
         }
     }
+}
+
+/// The source with every comment removed, so the scan reads code and nothing else (`#2664`).
+///
+/// Line comments run to the end of the line. Block comments nest in Rust, and an unbalanced `/*`
+/// would otherwise eat the rest of the file and make the guard pass by accident, so the depth is
+/// counted. String literals are left alone — a name inside one is still the name.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('/') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("//") {
+            // A line comment: drop to the newline, keep the newline itself.
+            let end = after.find('\n').map(|i| i + 1).unwrap_or(after.len());
+            rest = &after[end..];
+        } else if tail.starts_with("/*") {
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let bytes = tail.as_bytes();
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            rest = &tail[i..];
+        } else {
+            // A lone `/`, which is division or part of a path: keep it and carry on past it.
+            out.push('/');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }

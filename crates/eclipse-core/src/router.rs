@@ -279,6 +279,41 @@ pub trait HealthLog: Send + Sync {
     fn read(&self, route: &str) -> Option<crate::route_health::Health>;
     /// Write the row after an attempt.
     fn write(&self, health: &crate::route_health::Health);
+
+    /// `#2637`: read-modify-write one route's row under a single lock.
+    ///
+    /// Reading, waiting on a network call and writing back let two concurrent runs (the gateway
+    /// agent and a `delegate`/cron probe) lose an update: both saw trips = 1, both wrote trips = 2,
+    /// or a late failure overwrote a success that had just cleared the row. `attempts` is the
+    /// whole ladder state, so applying the transition here makes it atomic.
+    fn fail(
+        &self,
+        route: &str,
+        bench: crate::route_health::Bench,
+        now_ms: u64,
+        reason: &str,
+        policy: HealthPolicy,
+        retry_after_secs: Option<u64>,
+    ) {
+        // `#2637`: the default is the non-atomic pair, for a log that cannot lock (`MemoryHealth`
+        // in the tests) — the `SessionStore` overrides this with a transaction.
+        let before = self
+            .read(route)
+            .unwrap_or_else(|| crate::route_health::Health {
+                route: route.to_string(),
+                ..crate::route_health::Health::default()
+            });
+        let next = crate::route_health::after_failure(
+            &before,
+            bench,
+            now_ms,
+            reason,
+            policy.soft_trip_after,
+            policy.cooldown_secs,
+            retry_after_secs,
+        );
+        self.write(&next);
+    }
 }
 
 impl HealthLog for crate::session::SessionStore {
@@ -290,6 +325,30 @@ impl HealthLog for crate::session::SessionStore {
 
     fn write(&self, health: &crate::route_health::Health) {
         let _ = self.set_route_health(health);
+    }
+
+    /// `#2637`: the read-modify-write runs under the store's own lock, so two runs cannot both
+    /// advance a ladder rung or overwrite a success with a stale failure.
+    fn fail(
+        &self,
+        route: &str,
+        bench: crate::route_health::Bench,
+        now_ms: u64,
+        reason: &str,
+        policy: HealthPolicy,
+        retry_after_secs: Option<u64>,
+    ) {
+        let _ = self.update_route_health(route, |before| {
+            crate::route_health::after_failure(
+                before,
+                bench,
+                now_ms,
+                reason,
+                policy.soft_trip_after,
+                policy.cooldown_secs,
+                retry_after_secs,
+            )
+        });
     }
 }
 
@@ -402,36 +461,47 @@ impl Router {
         // ahead is benched, nothing is skipped and the whole chain is tried in order, so the run
         // still fails with the provider's real reason rather than with a bench it never asked
         // about. So the skip only happens when there is a usable route to skip to.
-        let now = crate::route_health::now_ms();
-        if let Some(log) = &self.health {
+        //
+        // `#2634`: the skip runs at the top of every attempt, not once before the loop. A hop
+        // (`idx += 1` at the bottom) landed the loop on a benched mid-chain route with no check at
+        // all — a revoked route 1 behind a healthy route 0 terminated the run instead of being
+        // skipped to the healthy route 2.
+        let skip_benched = |idx: usize| -> usize {
+            let Some(log) = &self.health else {
+                return idx;
+            };
+            let now = crate::route_health::now_ms();
             let open_at = |i: usize| {
                 self.entries
                     .get(i)
                     .and_then(|e| log.read(&e.name))
                     .and_then(|h| h.cooling_reason(now))
             };
-            let head = idx;
-            let usable = (head..self.entries.len()).any(|i| open_at(i).is_none());
-            if usable {
-                while let Some(reason) = open_at(idx) {
-                    // A route with nowhere to go is always tried: it is the last chance.
-                    let Some(next) = self.entries.get(idx + 1).map(|e| e.name.clone()) else {
-                        break;
-                    };
-                    {
-                        let mut st = self.state();
-                        st.hops.push(Hop {
-                            from: self.entries[idx].name.clone(),
-                            to: next,
-                            reason,
-                        });
-                        st.next = idx + 1;
-                    }
-                    idx += 1;
-                }
+            let usable = (idx..self.entries.len()).any(|i| open_at(i).is_none());
+            if !usable {
+                return idx;
             }
-        }
+            let mut at = idx;
+            while let Some(reason) = open_at(at) {
+                // A route with nowhere to go is always tried: it is the last chance.
+                let Some(next) = self.entries.get(at + 1).map(|e| e.name.clone()) else {
+                    break;
+                };
+                {
+                    let mut st = self.state();
+                    st.hops.push(Hop {
+                        from: self.entries[at].name.clone(),
+                        to: next,
+                        reason,
+                    });
+                    st.next = at + 1;
+                }
+                at += 1;
+            }
+            at
+        };
         loop {
+            idx = skip_benched(idx);
             let Some(entry) = self.entries.get(idx) else {
                 return Err(Error::provider("the route chain ran out of routes"));
             };
@@ -495,11 +565,19 @@ impl Router {
             // A billing failure is a *hop*, not a failed run: an out-of-credit route has a healthy
             // one behind it, and `is_retryable` says no to 402 only because repeating the same
             // request would fail the same way. Moving to the next route is the answer here.
+            //
+            // `#2632`: a content-policy refusal is the same shape. `route_health.rs` states it
+            // outright — "A content-policy refusal routes on but does not move the score. If a
+            // prompt is refused by policy, the next route may serve it" — and `verdict_for` answers
+            // `PolicyRefusal`, which is not retryable, so the run failed on the current route
+            // instead of hopping.
             let billing = matches!(
                 verdict,
                 crate::route_health::Verdict::Broken(crate::route_health::Bench::Billing)
             );
-            let stop = if billing && has_next && !after_text {
+            let policy_refusal = matches!(verdict, crate::route_health::Verdict::PolicyRefusal);
+            let hop_anyway = (billing || policy_refusal) && has_next && !after_text;
+            let stop = if hop_anyway {
                 None
             } else if !failure.is_retryable() {
                 Some(RouteStop::Failed)
@@ -518,22 +596,32 @@ impl Router {
             // `AfterText` is not charged to the route (`verdict_for` already answered Neutral).
             if let Some(log) = &self.health {
                 if let crate::route_health::Verdict::Broken(bench) = verdict {
-                    let before =
-                        log.read(&entry.name)
-                            .unwrap_or_else(|| crate::route_health::Health {
-                                route: entry.name.clone(),
-                                ..crate::route_health::Health::default()
-                            });
-                    let next = crate::route_health::after_failure(
-                        &before,
+                    // `#2637`: the whole transition runs under the log's own lock, and the clock is
+                    // read *now* — the value captured before the request was minutes stale after a
+                    // long timeout, which shortened the cooldown it wrote.
+                    log.fail(
+                        &entry.name,
                         bench,
-                        now,
+                        crate::route_health::now_ms(),
                         &failure.short_reason(),
-                        self.policy.soft_trip_after,
-                        self.policy.cooldown_secs,
+                        self.policy,
                         crate::route_health::retry_after_secs(&failure),
                     );
-                    log.write(&next);
+                }
+            }
+            // `#2635`: the whole chain failed for a reason that is not a rate limit. The primary
+            // is benched briefly (seconds, not minutes) so the next run does not start by paying
+            // the same dead route's timeout again — `Bench::Exhausted` was never written anywhere.
+            if stop == Some(RouteStop::Exhausted) && !after_text {
+                if let (Some(log), Some(primary)) = (&self.health, self.entries.first()) {
+                    log.fail(
+                        &primary.name,
+                        crate::route_health::Bench::Exhausted,
+                        crate::route_health::now_ms(),
+                        &failure.short_reason(),
+                        self.policy,
+                        None,
+                    );
                 }
             }
             if let Some(stop) = stop {

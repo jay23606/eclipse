@@ -8,7 +8,7 @@
 use eclipse_core::config::Config;
 use eclipse_core::runtime::Agent;
 use eclipse_web::app::Shared;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one probe may take. Long enough for a busy local server, short enough that the
 /// sixty-second tick never stacks two of them.
@@ -120,13 +120,37 @@ pub fn spawn_upgrade_check(cfg: Config, state: std::path::PathBuf) {
     if cfg.gateway.check_interval_hours == 0 {
         return;
     }
-    let every = Duration::from_secs(hours_as_secs(cfg.gateway.check_interval_hours));
+    // `#2646`: `hours_as_secs` saturates (`#396`), and `tokio::time::sleep` computes
+    // `Instant::now() + every` — a `Duration` of `u64::MAX` seconds overflows that add and panics
+    // *in the spawned task*, which silently kills the loop.
+    let Some(every) = upgrade_interval(cfg.gateway.check_interval_hours) else {
+        // Longer than the clock can express: ask once, then end. A single check is the honest
+        // reading of "check every 10^17 hours", and it is the one thing that cannot panic.
+        tokio::spawn(async move {
+            log_outcome(eclipse_core::update::refresh(&state, &cfg.update).await);
+        });
+        return;
+    };
     tokio::spawn(async move {
         loop {
             log_outcome(eclipse_core::update::refresh(&state, &cfg.update).await);
             tokio::time::sleep(every).await;
         }
     });
+}
+
+/// The sleep between two upgrade checks, or `None` when no `Instant` can hold it (`#2646`).
+///
+/// One place for the answer, so the guard can be tested without spawning a task that panics
+/// somewhere nobody watches: `tokio::time::sleep(d)` is `Instant::now() + d`, and that add
+/// overflows for a `Duration` of `u64::MAX` seconds — which `hours_as_secs` reaches by
+/// saturating (`#396`). A caller reads `None` as "ask once and stop".
+fn upgrade_interval(hours: u64) -> Option<Duration> {
+    if hours == 0 {
+        return None;
+    }
+    let every = Duration::from_secs(hours_as_secs(hours));
+    Instant::now().checked_add(every).map(|_| every)
 }
 
 /// One line per tick that did something. `NotDue` is the ordinary case once the answer is
@@ -224,6 +248,29 @@ mod tests {
         assert!(verdict_line(&Outcome::Failed("no route".into()))
             .expect("a failure is worth a line")
             .contains("no route"));
+    }
+
+    /// `#2646`: an interval too long for an `Instant` is refused, not handed to the sleep.
+    ///
+    /// `hours_as_secs` saturates to `u64::MAX` (`#396`), and `tokio::time::sleep` computes
+    /// `Instant::now() + every` — which overflows and panics *in the spawned task*, silently
+    /// killing the upgrade-check loop. `upgrade_interval` answers `None` there, so the caller
+    /// asks once and stops; a red-proof stubs `upgrade_interval` back to `Some(Duration::from_secs
+    /// (hours_as_secs(hours)))` and this goes red on the `1 << 57` line.
+    #[test]
+    fn an_upgrade_interval_past_the_clock_is_refused_rather_than_slept_on() {
+        let never = 1_u64 << 57;
+        assert_eq!(hours_as_secs(never), u64::MAX, "the value that saturates");
+        assert_eq!(
+            upgrade_interval(never),
+            None,
+            "a Duration of u64::MAX seconds cannot be added to an Instant"
+        );
+        // And an ordinary interval still answers a Duration to sleep on — this is a guard,
+        // not a cap.
+        assert_eq!(upgrade_interval(6), Some(Duration::from_secs(21_600)));
+        // `0` means "do not schedule at all", which the caller checks too.
+        assert_eq!(upgrade_interval(0), None);
     }
 
     /// `#396`: a TTL big enough to overflow must saturate to "never", never wrap to a small number.

@@ -97,6 +97,10 @@ pub struct TtyApprover {
     session: SessionAllows,
 }
 
+/// `#2650`: how long a non-interactive approval read may wait for an answer before the call is
+/// parked. The interactive prompt has no deadline — a person is there.
+const APPROVAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 impl TtyApprover {
     pub fn new(style: Style, session: SessionAllows) -> Self {
         Self { style, session }
@@ -114,7 +118,7 @@ impl Approver for TtyApprover {
         let tool_owned = tool.to_string();
         let summary_owned = summary.to_string();
         let style = self.style;
-        let choice = tokio::task::spawn_blocking(move || {
+        let read = tokio::task::spawn_blocking(move || {
             if interactive {
                 menu(&style, &tool_owned, &summary_owned)
                     // A terminal that cannot be put in raw mode is not a reason to refuse:
@@ -123,10 +127,29 @@ impl Approver for TtyApprover {
             } else {
                 line_prompt(&style, &tool_owned, &summary_owned)
             }
-        })
-        .await
-        .ok()
-        .flatten();
+        });
+        // `#2650`: an interactive prompt waits for the person as long as it takes — there *is*
+        // someone at the keyboard. A non-interactive read has nobody: a pipe that stays open and
+        // silent used to hang `eclipse run` forever instead of parking the call. The read itself
+        // cannot be interrupted (a blocking `read_line` in a pool thread), so the *await* is what
+        // is bounded — the run stops here and the call is recorded undecided, exit 3.
+        let choice = if interactive {
+            read.await.ok().flatten()
+        } else {
+            match tokio::time::timeout(APPROVAL_READ_TIMEOUT, read).await {
+                Ok(joined) => joined.ok().flatten(),
+                Err(_) => {
+                    eprintln!(
+                        "{}",
+                        self.style.dim(&format!(
+                            "no approval answer in {} s — parking the call",
+                            APPROVAL_READ_TIMEOUT.as_secs()
+                        ))
+                    );
+                    return Decision::Defer;
+                }
+            }
+        };
 
         // `#869`: no answer at all — the input ended, or there was never a keyboard — is not a
         // refusal. The call is recorded undecided and the run stops (exit 3), the same shape a

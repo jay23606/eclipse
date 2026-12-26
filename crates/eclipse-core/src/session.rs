@@ -3021,6 +3021,78 @@ impl SessionStore {
         })
     }
 
+    /// `#2637`: read one route's row, apply `f` and write the result, all under the store's own
+    /// lock.
+    ///
+    /// The router used to read the row, wait for the network call and write it back, so two
+    /// concurrent runs sharing `sessions.db` both saw `trips = 1` and both wrote `trips = 2` —
+    /// skipping a ladder rung — or a late failure overwrote a success that had just cleared the
+    /// row. Here the whole transition is one lock and one statement.
+    pub fn update_route_health(
+        &self,
+        route: &str,
+        f: impl FnOnce(&crate::route_health::Health) -> crate::route_health::Health,
+    ) -> Result<crate::route_health::Health> {
+        self.with_db(|db| {
+            let before = match db.conn.query_row(
+                "SELECT fails, trips, open_until_ms, terminal, last_error, last_at_ms
+                 FROM route_health WHERE route = ?1",
+                params![route],
+                |r| {
+                    Ok(crate::route_health::Health {
+                        route: route.to_string(),
+                        fails: r.get::<_, i64>(0)? as u32,
+                        trips: r.get::<_, i64>(1)? as u32,
+                        open_until_ms: r.get::<_, i64>(2)? as u64,
+                        terminal: r.get::<_, i64>(3)? != 0,
+                        last_error: r.get(4)?,
+                        last_at_ms: r.get::<_, i64>(5)? as u64,
+                    })
+                },
+            ) {
+                Ok(h) => h,
+                Err(rusqlite::Error::QueryReturnedNoRows) => crate::route_health::Health {
+                    route: route.to_string(),
+                    ..crate::route_health::Health::default()
+                },
+                Err(e) => return Err(Error::Session(format!("reading route health: {e}"))),
+            };
+            let next = f(&before);
+            let cleared = next.fails == 0
+                && next.trips == 0
+                && next.open_until_ms == 0
+                && !next.terminal
+                && next.last_error.is_none()
+                && next.last_at_ms == 0;
+            if cleared {
+                db.conn.execute(
+                    "DELETE FROM route_health WHERE route = ?1",
+                    params![&next.route],
+                )?;
+            } else {
+                db.conn.execute(
+                    "INSERT INTO route_health (route, fails, trips, open_until_ms, terminal,
+                        last_error, last_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(route) DO UPDATE SET
+                       fails = excluded.fails, trips = excluded.trips,
+                       open_until_ms = excluded.open_until_ms, terminal = excluded.terminal,
+                       last_error = excluded.last_error, last_at_ms = excluded.last_at_ms",
+                    params![
+                        &next.route,
+                        next.fails as i64,
+                        next.trips as i64,
+                        next.open_until_ms as i64,
+                        i64::from(next.terminal),
+                        &next.last_error,
+                        next.last_at_ms as i64,
+                    ],
+                )?;
+            }
+            Ok(next)
+        })
+    }
+
     /// Forget one route's health — the operator reset (`eclipse route health --reset <name>`).
     /// Returns `true` when a row was there to remove.
     pub fn reset_route_health(&self, route: &str) -> Result<bool> {
@@ -8525,6 +8597,59 @@ mod tests {
         let rows = store.route_healths().unwrap();
         assert_eq!(rows[0].route, "revoked", "the terminal one sorts first");
         assert!(rows[0].is_open(now + 10 * 365 * 24 * 3600 * 1000));
+    }
+
+    /// `#2637`: the read-modify-write of a route's health runs under the store's own lock, so two
+    /// concurrent failures advance the ladder **once each** instead of both reading `fails = 0`.
+    ///
+    /// The router used to read the row, wait on the network call and write the result back, so two
+    /// runs sharing `sessions.db` (the gateway agent and a `delegate`/cron probe) both saw
+    /// `trips = 1` and both wrote `trips = 2` — skipping a rung — and a late failure could
+    /// overwrite a success that had just cleared the row.
+    #[test]
+    fn a_route_health_transition_is_one_lock_and_two_runs_do_not_lose_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = crate::route_health::now_ms();
+        let policy = crate::router::HealthPolicy {
+            soft_trip_after: 1,
+            cooldown_secs: 0,
+        };
+        let log: std::sync::Arc<dyn crate::router::HealthLog> = std::sync::Arc::new(store.clone());
+
+        // Two failures that both read the row before either wrote: the ladder must count two, not
+        // one, and the second failure must see the first.
+        let fail = |log: &dyn crate::router::HealthLog| {
+            log.fail(
+                "pc1",
+                crate::route_health::Bench::Transient,
+                now,
+                "HTTP 503",
+                policy,
+                None,
+            );
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| fail(log.as_ref()));
+            }
+        });
+
+        let row = store.route_health("pc1").unwrap();
+        assert_eq!(
+            row.trips, 2,
+            "two failures are two rungs, even when they race: {row:?}"
+        );
+        assert_eq!(row.fails, 2, "and both are counted: {row:?}");
+        assert!(row.is_open(now), "the route is benched: {row:?}");
+
+        // And a success after them clears the row, not merges with it — the next read is a
+        // never-failed route.
+        log.write(&crate::route_health::after_success_named("pc1"));
+        assert!(
+            store.route_healths().unwrap().is_empty(),
+            "a success deletes the row rather than writing zeroes"
+        );
     }
 
     /// `#2426`: a pin holds a route *name* and a model *name* and never a credential. The row is

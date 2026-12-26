@@ -6,8 +6,9 @@
 //! waits for a diagnostic nobody publishes.
 //!
 //! Every test that needs an interpreter says so and returns when there is no `python3`: skipped
-//! tests print `skipped:` to stderr, so a green run with no interpreter in it is distinguishable
-//! from a green run that exercised the client.
+//! tests print `skipped:` to stderr — but libtest captures that output for a passing test, so a
+//! green run with no interpreter in it is only distinguishable with `--nocapture` (`#2672`).
+//! CI has `python3`, so the tests really run there.
 
 use eclipse_core::lsp::registry::{project_root, Registry};
 use eclipse_core::lsp::{Client, Failure, LspConfig, Routed, ServerSpec, WaitMode};
@@ -29,7 +30,15 @@ fn python() -> Option<PathBuf> {
 }
 
 fn skipped(test: &str) {
-    eprintln!("skipped: {test} — no python3 on PATH, so no fake language server can be started");
+    // `#2672`: libtest captures a passing test's output, so the `eprintln!` this used to be said
+    // nothing and a green run was indistinguishable from one that ran nothing. The notice goes to
+    // stdout, read with `--nocapture` — the second variant the issue offers, chosen over a panic
+    // because a box with no `python3` genuinely cannot run these and the gate must not go red for
+    // that (CI has it, and runs them).
+    println!(
+        "skipped: {test} — no python3 on PATH, so no fake language server can be started; \
+         run with `--nocapture` to see this line"
+    );
 }
 
 /// A server spec that runs the fake with `mode`, and writes its trace to `trace`.
@@ -512,8 +521,34 @@ async fn two_checks_of_one_path_never_overlap_and_two_paths_never_wait() {
     );
 
     // A different path is never behind that guard.
+    //
+    // `#2674`: this half used to run *after* `one.await` and `two.await` had joined both holders,
+    // so nothing held any lock and a registry with one global mutex passed it. A holder of
+    // `/w/one.rs` is kept alive across the other two locks now, and the second lock has to be
+    // taken while it is still held — bounded, so a registry that serialises everything fails
+    // instead of hanging.
+    let held = {
+        let registry = Arc::clone(&registry);
+        let file = file.clone();
+        tokio::spawn(async move {
+            let _guard = registry.lock_path(&file).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let started = Instant::now();
-    let _a = registry.lock_path(Path::new("/w/two.rs")).await;
-    let _b = registry.lock_path(Path::new("/w/three.rs")).await;
-    assert!(started.elapsed() < Duration::from_millis(500));
+    let took = tokio::time::timeout(Duration::from_millis(100), async {
+        let _a = registry.lock_path(Path::new("/w/two.rs")).await;
+        let _b = registry.lock_path(Path::new("/w/three.rs")).await;
+    })
+    .await;
+    assert!(
+        took.is_ok(),
+        "a different path waited behind `/w/one.rs`'s guard: the locks are one, not one per path"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "and it was taken while the other path's guard was still held"
+    );
+    held.await.unwrap();
 }
