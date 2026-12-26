@@ -6,6 +6,117 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.20] — 2026-12-26
+
+A whole-tree audit batch: the `audit-0.38.19` sweep's 64 findings, fixed and closed, plus the two
+issues filed while watching the batch run. Nothing here is a feature — it is 66 corrections, and
+the config shape does not move (**36**). Four of them are worth a sentence of their own: the shell
+no longer feeds a password to the command in front of a `sudo` (`#2621`), the model pill and the
+TUI's route readout follow the session's pin rather than the lane (`#2669`, `#2655`), route health
+is read-modify-written under one lock so two concurrent runs cannot skip a ladder rung (`#2637`),
+and the dashboard delivers the copy verb its file cards, tool rows and pane preview never had
+(`#2678`).
+
+### A shell command before `sudo` no longer gets the password (`#2621`)
+
+`rewrite_sudo` turned *any* command-position `sudo` into `sudo -S -p ''`, and the secret was written
+to the whole `sh -c`'s stdin. So `cat && sudo id` ran `cat` first, and on the retry `cat` read the
+plaintext password off stdin and printed it into the tool output and the transcript, while `sudo`
+still saw EOF. A `sudo` now has to be the **first word** of the command to be rewritten; anything
+after `&&`, `;`, `|`, a newline, a subshell or a shell keyword is left as typed and never reaches
+the secret flow. An environment assignment before it (`FOO=1 sudo id`) still leads, because it
+reads nothing from stdin.
+
+### The readout and the picker follow the session's pin (`#2655`, `#2656`, `#2669`)
+
+`route_infos()`, `reasoning_control()` and `pinned_route()` all answer for the in-memory lane slot;
+a pin is a row in `sessions.db` and is in force only inside a run. So a TUI `/route second` left the
+status line and the effort readout describing the route the person had just moved off, `/model`'s
+provider picker marked the lane's provider as current, and the dashboard's `pickModel` left the
+amber `.hopped` mark and the fallback tooltip on the pill after a pick. The TUI asks the store for
+the session's pin (`pinned_route_infos`, `reasoning_control_for_target`), `apply_model` adopts only
+in the arm where the pin landed, and the dashboard's pick goes through `setModelTarget`, which also
+drops the row's `served` record the mark is re-derived from.
+
+### Route health is one lock, and a hop's readings describe the route that answered (`#2614`, `#2615`, `#2637`)
+
+`#2637`: the router read a route's health row, waited on the network call, and wrote the result
+back — two runs sharing `sessions.db` both saw `trips = 1` and both wrote `trips = 2`, skipping a
+ladder rung, and a late failure could overwrite a success that had just cleared the row. The
+transition is one `SessionStore::update_route_health` call under the store's own lock, and the clock
+is read at write time rather than before the request. `#2614`: an off-chain pinned route now records
+its failures in the same store, so `route health` and `doctor` no longer call a dead pinned route
+healthy. `#2615`: after a fallback hop, the window key, the context reading, the vision plan and the
+reasoning report describe the route that *answered* — the run's router rides in a task-local and
+six readers follow it.
+
+### A copy verb on every text surface (`#2678`)
+
+Nothing in the transcript could be copied except a fenced code block: not the delivered-file card's
+preview, not a tool row's command, arguments, output or diff, not the workspace pane's preview. One
+clipboard helper now serves them all — `copyText` with the plain-`http` textarea fallback, and
+`copyButton` for the label rule (`copied` only when the write landed, `no clipboard` otherwise) —
+published on `window` because the pane is the page's second script block. The session menu's
+`copy id`, which had no fallback at all and answered `could not copy: TypeError` on a LAN origin,
+goes through the same helper. The card gains `copy` between `preview` and `download` and reads the
+whole file from the server; every tool row gains one labelled by what it copies (`copy output`,
+`copy command`, `copy url`, `copy path`, `copy results`, `copy content`), with a clamped diff
+saying so.
+
+#### The rest, by crate
+
+**core** — `#2616` a stall line is said on the turn that can carry it, not on one that defers;
+`#2617` a pinned default-route probe honours `[context] window_tokens`; `#2618` `spec_tokens` is
+refreshed once a budget exists; `#2619` every payload already written to a path counts as putting it
+back, so an alternating model trips the stall and cycle guards; `#2620` a resumed `sudo` reaches the
+live gate's `ask_secret`; `#2622` one process table for the whole process, not one per registry;
+`#2623` the first recalled fact is clipped to the cap; `#2625` the two breaker knobs are rendered by
+`route_add`/`route_update`; `#2626`–`#2628` the TOML walkers know a `"""` block, a value that runs
+past its line, and a fragment that starts with `[`; `#2629` a refused secret write is never echoed;
+`#2630` `Cancel::cancelled` enables its waiter before checking; `#2631` cache share rounds the way
+the dashboard does; `#2632` a content-policy refusal hops instead of failing the run; `#2633` the
+`debug_assert` that panicked in debug builds is gone; `#2634` the benched-route skip runs at the top
+of every attempt; `#2635` a chain exhaustion benches the primary briefly; `#2636` a stated cooldown
+is not capped at 60 s; `#2638` a padded allowlist entry is normalised; `#2639` a digest keeps an
+attached picture's label; `#2640` `fit`'s last two steps re-render with the tight marker;
+`#2657`/`#2658` the held recipe's project is recorded on the budget, so a deleted or broken recipe is
+still the exam; `#2659` the transcription read is bounded rather than trusting `meta.len()`;
+`#2660` Gemini and Gemma are no longer told both to batch tool calls and to make one call per step;
+`#2661` a dropped context file is not reported as fully kept; `#2662` a monitor script has a
+timeout; `#2663` `before_write` answers `Unknown` where the store is deliberately empty.
+
+**web** — `#2643` route health is read on the blocking pool; `#2644` the maintenance verb scans
+lockfiles there too; `#2645` `put_file` refuses a `.git` component the way `remove_path` does;
+`#2647` `/status` reports the session's pinned model; `#2668` the reset-health DELETE carries
+`X-Eclipse-CSRF`; `#2670` a tool result whose call is on an older page is held, not dropped;
+`#2671` draining the turn queue no longer discards a draft typed during the run; `#2679` the pane's
+preview no longer claims to be hiding part of a file the server gave whole.
+
+**gateway** — `#2641` a progress block that draws nothing settles without waiting out
+`PROGRESS_SETTLE`; `#2642` a stopped run hands on no leftover steer, so `/stop` stops the chat's
+work; `#2646` an upgrade interval too long for an `Instant` is refused instead of panicking in the
+spawned task.
+
+**cli** — `#2649` a `shell_allowlist` refusal exits 1 without `--strict`; `#2650` the non-interactive
+approval read has a deadline; `#2651` `AgentEvent::Notice` goes through `sanitize`; `#2652` a bare
+relative `deliver` filename no longer fails the run; `#2653` `web passwd --user ""` is refused;
+`#2654` `gateway restart` loads the environment the installed unit pins; `#2664` the terminal guard
+scans code, not comments.
+
+**docs** — `#2665`, `#2666`, `#2667`, `#2676`, `#2677`: `git` and `find` are refused allowlist
+entries and are no longer offered as examples; the fs table carries all six routes including
+`/api/fs/stream`; the dashboard shows every route's model; and Eclipse does have a messaging lane —
+the Telegram bot — which the `platforms: none configured` line denied.
+
+**tests** — `#2672` a skipped test says so where `--nocapture` can read it; `#2673` the goals test
+asserts on the turn requests, not the judgement bodies that embedded the reply; `#2674` the
+per-path lock test holds one path while taking the other two; `#2675` `docs_claims` reads the
+shipped set from the changelog instead of three issue numbers.
+
+`#2648` was **filed-and-wrong** and is closed with the reason: `eclipse run -s <id>` creating the
+session is what six tests depend on. `#2624` (browser egress) stays open — its own fix is a
+netguard-enforcing proxy in the browser container, not a patch to this tree.
+
 ## [0.38.19] — 2026-12-26
 
 A repair release in three parts: `context show -s` now says what fills the window rather than only
