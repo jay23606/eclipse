@@ -73,7 +73,9 @@ repository; where something is approximate or missing, it says so.
   on exit so even a double-forked daemon reparented to init dies with the call). It is still not
   a complete sandbox: there is no seccomp filter or CPU quota, and without a writable cgroup v2
   hierarchy (or on non-Linux hosts) memory/pids ceilings and `cgroup.kill` do not apply;
-- a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
+- a multi-channel bot framework (no chat, email or Slack/Discord gateways); `#2677` the one
+  messaging lane it does carry is **Telegram**, in `eclipse-gateway` (`[[bot]]` with
+  `adapter = "telegram"`, see *Putting a bot on Telegram* below) — and it speaks
   only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs).
 
 ## Installing
@@ -3622,9 +3624,11 @@ exit code: 0
   tick cannot take the dashboard with it*), so saying "the scheduler is down" whenever the gateway
   is down would be wrong in the normal case where a timer is firing jobs and no gateway is running.
 
-`/platforms` prints the same report and, under it, the platform table. There are no platforms yet —
-the gateway carries the dashboard API and the scheduler, and no messaging front end is attached to
-it — so what it prints is `platforms: none configured` and the columns one will have
+`/platforms` prints the same report and, under it, the platform table. `#2677`: the gateway does
+attach one messaging lane — the Telegram bot (`[[bot]]`, `adapter = "telegram"` in
+`eclipse-gateway/src/telegram.rs`) — but the table is still an empty const of `Platform` rows, so
+it does not count it yet. What `/platforms` prints is `platforms: none configured`, a sentence
+saying the table does not count the Telegram lane yet, and the columns a row will have
 (`name · transport · state · requests carried`). An alias that pretended otherwise would be worse
 than no alias.
 
@@ -4831,11 +4835,13 @@ answering the menu forever:
 ```toml
 [tools]
 shell = "allow"
-shell_allowlist = ["date", "ls", "git", "cat"]
+shell_allowlist = ["date", "ls", "cat", "wc"]
 ```
 
 `shell_allowlist` means `shell` runs *only* those programs, executed directly with no
-shell syntax, so anything else is refused rather than asked.
+shell syntax, so anything else is refused rather than asked. `#2676`: every entry here has to pass
+the load-time check below — `git` (it runs hooks) and `find` (its arguments are a command) are
+both refused, so neither can be written into this list at all.
 
 **Arguments are not constrained**, so the list is only as narrow as the programs on it — and a
 program whose own flags run a command is not a restriction at all. `shell_allowlist = ["python3"]`
