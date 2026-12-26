@@ -295,6 +295,17 @@ enum Cmd {
     /// Ask the configured server which models it serves
     Models,
 
+    /// Show (or reset) which routes are benched, and why (`#2608`)
+    ///
+    /// A route that failed is benched for a cooling-off window so the next run, cron tick or
+    /// flare does not pay its connect timeout again. This reads that table: what is open, how
+    /// long is left, and the last error. `--reset` clears one, which is what to run after fixing
+    /// the server or topping up the account.
+    Route {
+        #[command(subcommand)]
+        action: RouteCmd,
+    },
+
     /// Inspect the tools the model is offered, and the schema that describes them
     Tools {
         #[command(subcommand)]
@@ -515,6 +526,20 @@ enum ScriptsCmd {
     },
     /// Print a script as it is, shebang included
     Cat { name: String },
+}
+
+#[derive(Subcommand)]
+enum RouteCmd {
+    /// Which routes are benched, how long is left, and the last error (`#2608`)
+    Health {
+        /// Machine-readable: one JSON row per route
+        #[arg(long)]
+        json: bool,
+        /// Forget one route's health — what to run once the server is fixed or the account is
+        /// topped up. A route not named keeps its row.
+        #[arg(long, value_name = "NAME")]
+        reset: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4535,6 +4560,88 @@ async fn real_main() -> Result<()> {
             }
             return Ok(());
         }
+        Some(Cmd::Route { action }) => match action {
+            RouteCmd::Health { json, reset } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+                // `#2608`: the operator reset. A route whose server is fixed, or whose account
+                // was topped up, must be reachable again without deleting a database row by hand.
+                if let Some(name) = reset.as_deref() {
+                    let cleared = store.reset_route_health(name)?;
+                    println!(
+                        "{} {}",
+                        style.dim(if cleared { "cleared:" } else { "nothing:" }),
+                        if cleared {
+                            format!("route `{name}` is trusted again")
+                        } else {
+                            format!("route `{name}` had no health row")
+                        }
+                    );
+                    return Ok(());
+                }
+                // Every route the chain names, plus any route with a row that is no longer in it:
+                // a route removed from the config with a bench still on record is a fact worth
+                // showing rather than a row that disappears.
+                let rows = store.route_healths()?;
+                let now = eclipse_core::route_health::now_ms();
+                let mut known: Vec<String> = Agent::from_config(&cfg)?
+                    .route_infos()
+                    .into_iter()
+                    .map(|r| r.name)
+                    .collect();
+                for row in &rows {
+                    if !known.contains(&row.route) {
+                        known.push(row.route.clone());
+                    }
+                }
+                if *json {
+                    let out: Vec<serde_json::Value> = known
+                        .iter()
+                        .map(|name| {
+                            let h = rows
+                                .iter()
+                                .find(|r| &r.route == name)
+                                .cloned()
+                                .unwrap_or_else(|| eclipse_core::route_health::Health {
+                                    route: name.clone(),
+                                    ..eclipse_core::route_health::Health::default()
+                                });
+                            serde_json::json!({
+                                "route": h.route,
+                                "open": h.is_open(now),
+                                "terminal": h.terminal,
+                                "remaining_secs": h.remaining_secs(now),
+                                "fails": h.fails,
+                                "trips": h.trips,
+                                "last_error": h.last_error,
+                                "last_at_ms": h.last_at_ms,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::Value::Array(out));
+                } else if known.is_empty() {
+                    println!("{} no routes are configured", style.dim("note:"));
+                } else {
+                    for name in &known {
+                        let h = rows
+                            .iter()
+                            .find(|r| &r.route == name)
+                            .cloned()
+                            .unwrap_or_else(|| eclipse_core::route_health::Health {
+                                route: name.clone(),
+                                ..eclipse_core::route_health::Health::default()
+                            });
+                        let line = eclipse_core::route_health::describe_row(&h, now);
+                        if h.is_open(now) {
+                            println!("{} {line}", style.yellow("benched:"));
+                        } else {
+                            println!("{} {line}", style.dim("ok:"));
+                        }
+                    }
+                }
+            }
+        },
         Some(Cmd::Models) => {
             let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;
@@ -5104,7 +5211,7 @@ async fn real_main() -> Result<()> {
                         if bad.is_empty() {
                             return Err(e);
                         }
-                        if json {
+                        if *json {
                             let rows: Vec<serde_json::Value> = bad
                                 .iter()
                                 .map(|b| {

@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 35;
+pub const CONFIG_VERSION: u32 = 36;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -504,6 +504,17 @@ pub struct ProviderConfig {
     /// A connect-stage failure (refused, DNS, TLS) never reached the server and is always repeated.
     pub retry_after_send: bool,
     pub retry_base_delay_ms: u64,
+    /// Consecutive transient failures (`429`/5xx/transport, a cut stream) that bench a route
+    /// (`#2608`). `3` by default; a **negative** value means transient failures never bench a
+    /// route at all, so every run tries every route in chain order.
+    ///
+    /// A billing failure or a revoked credential does not consult this: it hard-trips on the
+    /// first failure, because repeating it would fail the same way.
+    pub soft_trip_after: i32,
+    /// Replaces the cooling-off ladder (`60`, `300`, `1800` s by trip count) when positive.
+    /// `0` — the default — keeps the ladder, which is the right answer for a route whose recovery
+    /// time nobody stated.
+    pub cooldown_secs: u64,
     /// Soft cap on the conversation sent to the model, in estimated tokens (characters
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
     /// by a marker note. 0 = disabled.
@@ -886,6 +897,8 @@ impl Default for ProviderConfig {
             max_retries: 3,
             retry_after_send: false,
             retry_base_delay_ms: 2000,
+            soft_trip_after: crate::route_health::DEFAULT_SOFT_TRIP_AFTER,
+            cooldown_secs: 0,
             context_budget_tokens: 0,
             window_tokens: 0,
             max_tokens: None,

@@ -59,6 +59,7 @@ pub mod question;
 pub mod reasoning;
 pub mod redact;
 pub mod risk;
+pub mod route_health;
 pub mod router;
 pub mod runtime;
 pub mod sandbox;

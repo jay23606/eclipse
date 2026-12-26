@@ -191,6 +191,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
+    check_route_health(cfg, env, &mut found);
     check_setup_record(cfg, env, &mut found);
     check_docs(env, &mut found);
     check_browser(cfg, &mut found);
@@ -199,6 +200,76 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_formatters(cfg, &mut found);
     check_lsp(cfg, &mut found);
     found
+}
+
+/// Which routes the breaker has benched, and how long is left (`#2608`).
+///
+/// The breaker's whole purpose is to be invisible when it works — a route skipped for cooling off
+/// turns a 14-second timeout into an instant hop — so `doctor` is where a person finds out it is
+/// holding a route down. One finding naming every open route with its window and its last error,
+/// and a `.fix()` naming the reset verb: a bench is something a person clears after fixing the
+/// server, not something to wait out blind.
+///
+/// Nothing here opens a socket: the table is the record of a failure that already happened.
+fn check_route_health(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let Ok(dir) = cfg.sessions_dir(env) else {
+        return;
+    };
+    let store = crate::session::SessionStore::new(dir);
+    let rows = match store.route_healths() {
+        Ok(rows) => rows,
+        // A store this build cannot read is not a finding here: `check_sessions` is the row that
+        // reports a broken store, and saying it twice reads as two problems.
+        Err(_) => return,
+    };
+    let now = crate::route_health::now_ms();
+    let open: Vec<&crate::route_health::Health> = rows.iter().filter(|h| h.is_open(now)).collect();
+    if open.is_empty() {
+        if !rows.is_empty() {
+            found.push(Finding::ok(
+                "provider",
+                format!(
+                    "no route is benched ({} has a past failure on record that has expired)",
+                    rows.len()
+                ),
+            ));
+        }
+        return;
+    }
+    let listed: Vec<String> = open
+        .iter()
+        .map(|h| match &h.last_error {
+            Some(why) => format!(
+                "`{}` ({}; last error {why})",
+                h.route,
+                match h.terminal {
+                    true => "benched until the credential is fixed".to_string(),
+                    false => format!("{} s left", h.remaining_secs(now)),
+                }
+            ),
+            None => format!("`{}`", h.route),
+        })
+        .collect();
+    let terminal = open.iter().any(|h| h.terminal);
+    found.push(
+        Finding::new(
+            if terminal {
+                Level::Problem
+            } else {
+                Level::Warn
+            },
+            "provider",
+            format!(
+                "{} route(s) are benched and will be skipped: {}",
+                open.len(),
+                listed.join(", ")
+            ),
+        )
+        .fix(
+            "fix the server or the account, then `eclipse route health --reset <name>` to trust \
+             it again — a cooling-off window expires on its own, a benched credential does not",
+        ),
+    );
 }
 
 /// What `setup` recorded against what the config says now (`#1726`).
@@ -4275,6 +4346,106 @@ model = "m"
         .is_empty());
         assert!(crate::tools_allowlist::check_config_text("this is not toml = = =").is_empty());
         assert!(crate::tools_allowlist::check_config_text("").is_empty());
+    }
+
+    /// `#2608`: the breaker is invisible when it works, so `doctor` is where a person finds out a
+    /// route is being held down. One finding, naming the route, its window and its last error,
+    /// with a `.fix()` naming the reset verb.
+    #[test]
+    fn a_benched_route_is_reported_with_its_window_and_a_reset_verb() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let cfg = Config::default();
+        let store = crate::session::SessionStore::new(cfg.sessions_dir(&env).unwrap());
+        let now = crate::route_health::now_ms();
+        let bench = crate::route_health::after_failure(
+            &crate::route_health::Health {
+                route: "pc1".into(),
+                ..crate::route_health::Health::default()
+            },
+            crate::route_health::Bench::Transient,
+            now,
+            "HTTP 503",
+            1,
+            0,
+            None,
+        );
+        store.set_route_health(&bench).unwrap();
+
+        let findings = check(&cfg, &env);
+        let row = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("benched"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert!(row.detail.contains("`pc1`"), "{:?}", row.detail);
+        assert!(
+            row.detail.contains("HTTP 503"),
+            "the last error is in the row: {:?}",
+            row.detail
+        );
+        assert!(
+            row.detail.contains("s left"),
+            "and how long is left: {:?}",
+            row.detail
+        );
+        assert!(
+            row.fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("route health --reset")),
+            "the fix names the reset verb: {:?}",
+            row.fix
+        );
+
+        // And a cleared route has nothing to report: `set_route_health` on a cleared row deletes
+        // it, so the table is empty and no row is added at all.
+        store
+            .set_route_health(&crate::route_health::after_success_named("pc1"))
+            .unwrap();
+        let findings = check(&cfg, &env);
+        assert!(
+            !areas(&findings, "provider")
+                .iter()
+                .any(|f| f.detail.contains("benched")),
+            "{findings:#?}"
+        );
+    }
+
+    /// `#2608`: a terminal bench is a `Problem`, not a `Warn` — a revoked credential does not
+    /// expire, so it is not something to wait out.
+    #[test]
+    fn a_benched_credential_is_a_problem_not_a_warning() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let cfg = Config::default();
+        let store = crate::session::SessionStore::new(cfg.sessions_dir(&env).unwrap());
+        let now = crate::route_health::now_ms();
+        store
+            .set_route_health(&crate::route_health::after_failure(
+                &crate::route_health::Health {
+                    route: "cloud".into(),
+                    ..crate::route_health::Health::default()
+                },
+                crate::route_health::Bench::Revoked,
+                now,
+                "HTTP 401",
+                1,
+                0,
+                None,
+            ))
+            .unwrap();
+        let findings = check(&cfg, &env);
+        let row = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("benched"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert_eq!(row.level, Level::Problem);
+        assert!(
+            row.detail.contains("benched until the credential is fixed"),
+            "{:?}",
+            row.detail
+        );
     }
 
     /// The suggestion the build makes and a machine without `~/.aws` is not a finding: a warning

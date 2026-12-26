@@ -3273,7 +3273,21 @@ impl Agent {
                 }
             })
             .collect();
-        let router = Arc::new(crate::router::Router::new(entries)?);
+        // `#2608`: the breaker's memory is the store the run already holds, so a route that failed
+        // is still benched on the next run — no new plumbing reaches the loop. The policy comes
+        // from the route in force, which is where `max_retries` and the backoff already live.
+        let policy = crate::router::HealthPolicy {
+            soft_trip_after: self
+                .effective_cfg()
+                .map(|c| c.soft_trip_after)
+                .unwrap_or(crate::route_health::DEFAULT_SOFT_TRIP_AFTER),
+            cooldown_secs: self.effective_cfg().map(|c| c.cooldown_secs).unwrap_or(0),
+        };
+        let router = Arc::new(
+            crate::router::Router::new(entries)?
+                .with_health(Arc::new(self.store.clone()))
+                .with_health_policy(policy),
+        );
         let run_provider = RunProvider {
             provider: router.clone(),
             router: Some(router),
