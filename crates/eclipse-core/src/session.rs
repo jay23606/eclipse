@@ -412,6 +412,17 @@ pub struct Handoff {
     /// contributed and on whose authority, without parsing the document.
     #[serde(default)]
     pub judgement: Option<Judgement>,
+    /// `#2593`: why there is no judgement section, when the pass was asked for and left none.
+    ///
+    /// The pass can fail four ways — a timeout, a provider error, a validator's sentence, or a
+    /// document with no room for the section — and all four used to look exactly like a pass that
+    /// was never asked for: `judgement: None`, nothing in the record, nothing in the journal. A
+    /// session that paid for the call on every compaction could not say which it had. `None` here
+    /// beside `judgement: None` means the pass was not asked for.
+    ///
+    /// `#[serde(default)]`, so a record written before this field existed still loads.
+    #[serde(default)]
+    pub judgement_note: Option<String>,
     /// `#657`: the plan revision the plan block was rendered from. A stored handoff is a cache of
     /// a compile, and the plan is store state that moves between two writes — so a handoff is only
     /// usable for the revision it was compiled at, or the block a model reads back would name the
@@ -427,6 +438,23 @@ pub struct Judgement {
     /// The auxiliary route that answered, as this process named it.
     pub model: String,
     pub generated_at_ms: u64,
+}
+
+/// What a compaction has to say about the judgement pass, whether or not it produced a section.
+///
+/// `#2593`: this is the outcome, not the answer. A handoff stores it as either
+/// [`Handoff::judgement`] or [`Handoff::judgement_note`] — never both, and never neither for a pass
+/// that was asked for — so the record says which of the three things happened instead of leaving a
+/// `null` that means all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgementOutcome {
+    /// `[context] judge` did not ask for the pass: no call was made.
+    NotAsked,
+    /// The answer survived the validator and is a section of the document.
+    Used(Judgement),
+    /// The pass was asked for and left no section. The sentence is the reason: a timeout, a
+    /// provider error, the validator's refusal, or a document with no room for the section.
+    Missing(String),
 }
 
 impl Handoff {
@@ -511,6 +539,14 @@ impl Memory {
             if let Some(j) = &h.judgement {
                 if j.text.trim().is_empty() || j.text.trim() != j.text {
                     return Err("empty or untrimmed judgement".into());
+                }
+            }
+            // `#2593`: the reason a section is missing is stored like any other sentence, so it has
+            // to be one. A blank note would put the whole problem back: a record that says nothing
+            // where it should say why.
+            if let Some(note) = &h.judgement_note {
+                if note.trim().is_empty() || note.trim() != note {
+                    return Err("empty or untrimmed judgement note".into());
                 }
             }
         }
@@ -3118,17 +3154,26 @@ impl SessionStore {
     /// An existing memory that does *not* validate is replaced rather than preserved — a
     /// malformed record is not a fact worth defending, and refusing to save would leave the
     /// session with no handoff at all.
+    ///
+    /// `judged` is the whole outcome of the judgement pass (`#2593`), not its answer: a pass that
+    /// was asked for and left no section stores *why* in [`Handoff::judgement_note`], so a record
+    /// with no section no longer reads the same as a record whose pass was never asked for.
     pub fn save_handoff(
         &self,
         id: &str,
         covered: crate::context::Trimmed,
         span: (Option<u64>, Option<u64>),
         text: &str,
-        judgement: Option<Judgement>,
+        judged: JudgementOutcome,
         plan_revision: Option<u64>,
     ) -> Result<()> {
         validate_id(id)?;
         let mut memory = self.current(id);
+        let (judgement, judgement_note) = match judged {
+            JudgementOutcome::NotAsked => (None, None),
+            JudgementOutcome::Used(judgement) => (Some(judgement), None),
+            JudgementOutcome::Missing(why) => (None, Some(why)),
+        };
         memory.handoff = Some(Handoff {
             text: text.to_string(),
             version: crate::compact::VERSION.to_string(),
@@ -3138,6 +3183,7 @@ impl SessionStore {
             covered_to: span.1,
             generated_at_ms: now_ms(),
             judgement,
+            judgement_note,
             plan_revision,
         });
         self.save_memory(id, &memory)
@@ -5952,6 +5998,7 @@ mod tests {
             covered_to: None,
             generated_at_ms: 1_700_000_000_000,
             judgement: None,
+            judgement_note: None,
             plan_revision: None,
         }
     }
@@ -6006,7 +6053,7 @@ mod tests {
                 },
                 NO_SPAN,
                 "## Log\n[#0]",
-                None,
+                JudgementOutcome::NotAsked,
                 None,
             )
             .unwrap();
@@ -6047,7 +6094,7 @@ mod tests {
                 },
                 NO_SPAN,
                 "## Log\nA",
-                None,
+                JudgementOutcome::NotAsked,
                 None,
             )
             .unwrap();
@@ -6067,7 +6114,7 @@ mod tests {
                 },
                 NO_SPAN,
                 "## Log\nB",
-                Some(Judgement {
+                JudgementOutcome::Used(Judgement {
                     text: "- because the first answer settled it".into(),
                     model: "aux".into(),
                     generated_at_ms: 1,
@@ -6083,6 +6130,77 @@ mod tests {
             h.judgement.unwrap().model,
             "aux",
             "and the judgement travels with the document it belongs to"
+        );
+    }
+
+    /// `#2593`: a handoff with no judgement section keeps the reason the section is not there.
+    ///
+    /// The four ways the pass can fail used to be indistinguishable from a pass nobody asked for:
+    /// `judgement: null`, an empty journal line, and — because the call was paid for on every
+    /// compaction — a session quietly recompiling a document it could not explain.
+    #[test]
+    fn a_handoff_that_keeps_no_section_keeps_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let why = "3 bullet(s) named something the digest does not contain";
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 1,
+                    messages: 2,
+                },
+                NO_SPAN,
+                "## Log\nA",
+                JudgementOutcome::Missing(why.into()),
+                None,
+            )
+            .unwrap();
+        let h = store.readable_memory(&id).unwrap().handoff.unwrap();
+        assert_eq!(h.judgement, None, "no section was stored");
+        assert_eq!(
+            h.judgement_note.as_deref(),
+            Some(why),
+            "and the reader is told why, instead of reading a `null` that also means \"not asked\""
+        );
+
+        // The reason travels in the record itself, so a later reader does not need this process.
+        let raw = serde_json::to_string(&h).unwrap();
+        assert!(raw.contains("judgement_note"), "{raw}");
+
+        // A note that is not a sentence is refused: the whole point is that the record says
+        // something where it used to say nothing.
+        let mut blank = handoff("## Log\nB", 1, 2);
+        blank.judgement_note = Some("  ".into());
+        assert_eq!(
+            Memory {
+                version: MEMORY_VERSION,
+                handoff: Some(blank),
+            }
+            .validate()
+            .unwrap_err(),
+            "empty or untrimmed judgement note"
+        );
+    }
+
+    /// A record written before `judgement_note` existed still loads — and says nothing about a
+    /// reason, which is the honest reading of an old file: nobody recorded one.
+    #[test]
+    fn a_record_from_before_the_reason_existed_still_loads() {
+        let body = format!(
+            r###"{{"version":3,"handoff":{{"text":"## Log\nA","version":"{}",
+                 "covered_turns":1,"covered_messages":2,"covered_from":2,"covered_to":3,
+                 "generated_at_ms":7}}}}"###,
+            crate::compact::VERSION
+        );
+        let m: Memory = serde_json::from_str(&body).unwrap();
+        assert!(m.validate().is_ok(), "an old record is still usable");
+        assert_eq!(
+            m.handoff.unwrap().judgement_note,
+            None,
+            "an absent field is not a reason"
         );
     }
 
@@ -6174,7 +6292,7 @@ mod tests {
                 },
                 NO_SPAN,
                 "## Log\nthey agreed on the plan",
-                None,
+                JudgementOutcome::NotAsked,
                 None,
             )
             .unwrap();

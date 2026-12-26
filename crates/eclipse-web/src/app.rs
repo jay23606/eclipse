@@ -21670,6 +21670,96 @@ mod tests {
         );
     }
 
+    /// `#2597`: one scrollbar, every container that scrolls.
+    ///
+    /// The page themed `#sessions` and nothing else, so the transcript, the plan box, the code
+    /// previews, the popovers and the panes drew the engine's own — a ~15 px light track with a
+    /// button at each end, the brightest thing on a dark page. The shape is one shared list now, and
+    /// this test reads it as one: every container that scrolls is named on it exactly once, the
+    /// pseudo-elements and the standard properties both say the same thing, and no id keeps a block
+    /// of its own.
+    #[test]
+    fn one_scrollbar_rule_covers_every_scroll_container() {
+        // The block, whitespace flattened: the claim is about what the page says, not about where it
+        // wraps a line. It ends where the session list's own comment begins.
+        let start = INDEX_HTML
+            .find("#sessions, #log, .prows,")
+            .expect("the shared scrollbar selector list is gone (`#2597`)");
+        let block = &INDEX_HTML[start..];
+        let block = &block[..block.find("The session list: a scroll column").unwrap()];
+        let flat = block.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let list = &block[..block.find('{').unwrap()];
+        let list = list.split_whitespace().collect::<Vec<_>>().join(" ");
+        for container in [
+            "#sessions",
+            "#log",
+            ".prows",
+            "#filestree",
+            "#filepreview pre",
+            "details.tool .preview pre",
+            "#setrows",
+            "#setsections",
+            "#models",
+            "#effortmenu",
+            "#cmdmenu",
+            "#gwpanel",
+            "#cronpane",
+            "#mcppane",
+            "#problemspane",
+            "#botspane",
+            "#flarespane",
+            "#taskspane",
+        ] {
+            assert_eq!(
+                list.matches(container).count(),
+                1,
+                "`{container}` scrolls and is not on the shared scrollbar list exactly once: {list}"
+            );
+        }
+
+        // `scrollbar-width`/`scrollbar-color` are what Firefox reads; the pseudo-elements do not
+        // inherit, so each of the five webkit rules names the same list again rather than an id.
+        assert!(
+            flat.contains(
+                "scrollbar-color:color-mix(in srgb, var(--fg) 14%, transparent) transparent; }"
+            ) && flat.contains("scrollbar-width:thin;"),
+            "the shared list states the properties Firefox reads: {flat}"
+        );
+        assert_eq!(
+            flat.matches(":is(#sessions, #log, .prows,").count(),
+            5,
+            "all five webkit rules carry the same list, so there is one block and not one per id"
+        );
+        assert!(
+            flat.contains(")::-webkit-scrollbar { width:8px; height:8px; }"),
+            "the thumb is 8 px, the session list's width, on both axes"
+        );
+        assert!(
+            flat.contains(
+                ")::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--fg) 12%, transparent); \
+                 border-radius:8px; border:2px solid transparent; background-clip:padding-box; }"
+            ) && flat.contains(
+                ")::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb, var(--fg) 22%, \
+                 transparent); border-radius:8px; border:2px solid transparent; \
+                 background-clip:padding-box; }"
+            ),
+            "a rounded thumb at 12 % that lifts to 22 % under the pointer: {flat}"
+        );
+        assert!(
+            flat.contains(")::-webkit-scrollbar-track { background:transparent; border:0; }"),
+            "no light track — that was the brightest thing on the page"
+        );
+        assert!(
+            flat.contains(")::-webkit-scrollbar-button { display:none; width:0; height:0; }"),
+            "no arrow buttons at the ends of the bar"
+        );
+        // One block, not one per id: a second `#something::-webkit-scrollbar` is the drift back, and
+        // a second `scrollbar-width` is the same drift stated twice.
+        assert!(!INDEX_HTML.contains("#sessions::-webkit-scrollbar"));
+        assert_eq!(INDEX_HTML.matches("scrollbar-width:thin").count(), 1);
+    }
+
     #[test]
     fn the_providers_view_draws_its_cards_from_the_route_surface() {
         assert!(

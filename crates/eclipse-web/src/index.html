@@ -485,18 +485,52 @@
     box-shadow:0 0 8px color-mix(in srgb, var(--accent) 70%, transparent); }
   #archtoggle input:focus-visible + .track { outline:2px solid var(--accent); outline-offset:2px; }
 
+  /* `#2597`: one scrollbar, every container that scrolls. 8 px, a rounded `--fg` thumb at 12 % that
+     lifts to 22 % under the pointer, a transparent track and no arrow buttons. That shape lived on
+     `#sessions` alone, so the transcript, the plan box, the code previews, the popovers and the panes
+     drew the engine's own: a ~15 px light track with a button at each end, the brightest thing on a
+     dark page. `scrollbar-width`/`scrollbar-color` are what Firefox reads; the pseudo-elements are
+     what Blink and WebKit draw, and they do not inherit, so `:is()` names the same list again. */
+  #sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+  .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+  #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+  #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane {
+    scrollbar-width:thin;
+    scrollbar-color:color-mix(in srgb, var(--fg) 14%, transparent) transparent; }
+  :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+    .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+    #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+    #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar {
+    width:8px; height:8px; }
+  :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+    .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+    #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+    #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb {
+    background:color-mix(in srgb, var(--fg) 12%, transparent);
+    border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
+  :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+    .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+    #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+    #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb:hover {
+    background:color-mix(in srgb, var(--fg) 22%, transparent);
+    border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
+  :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+    .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+    #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+    #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-track {
+    background:transparent; border:0; }
+  :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
+    .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
+    #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
+    #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-button {
+    display:none; width:0; height:0; }
+
   /* The session list: a scroll column that fades into its own edges, glass rows, the accent only on
      the row being read and on the ember of a row a live process holds. */
   #sessions { list-style:none; margin:0; padding:2px 0 22px; overflow-y:auto; flex:1 1 auto;
-    min-height:0; scrollbar-width:thin;
-    scrollbar-color:color-mix(in srgb, var(--fg) 14%, transparent) transparent;
+    min-height:0;
     -webkit-mask-image:linear-gradient(180deg, transparent 0, black 8px, black calc(100% - 22px), transparent 100%);
             mask-image:linear-gradient(180deg, transparent 0, black 8px, black calc(100% - 22px), transparent 100%); }
-  #sessions::-webkit-scrollbar { width:8px; }
-  #sessions::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--fg) 12%, transparent);
-    border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
-  #sessions::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb, var(--fg) 22%, transparent);
-    background-clip:padding-box; border:2px solid transparent; }
   #sessions li { cursor:pointer; font-size:13px; }
   /* A find hit (#240's search): two lines — the session and the line that matched it. */
   #sessions li:not(.session):not(.group) { padding:8px 16px;
