@@ -14018,6 +14018,70 @@ mod tests {
         );
     }
 
+    /// `#2668`, `#2669`, `#2670`, `#2671`: four defects in the page's own plumbing, each an
+    /// assertion the page can keep because the shape it must have is a sentence in the file.
+    #[test]
+    fn the_pages_write_and_replay_paths_keep_their_own_rules() {
+        let page = include_str!("index.html");
+
+        // `#2668`: the route-health reset went out as a raw `fetch` with no CSRF header.
+        assert!(
+            page.contains("await write('DELETE', '/api/routes/' + encodeURIComponent(route.name) + '/health')"),
+            "the reset-health DELETE goes through the one CSRF-carrying helper"
+        );
+        assert!(
+            !page.contains("'/api/routes/' + encodeURIComponent(route.name) + '/health', {\n            method: 'DELETE',"),
+            "and not as a raw fetch beside it"
+        );
+
+        // `#2669`: a pick must take the hop mark off, and the row's `served` record with it.
+        let set_target = page
+            .find("function setModelTarget(model, route) {")
+            .expect("setModelTarget");
+        let end = page[set_target..].find("\n  }").expect("its end") + set_target;
+        assert!(
+            page[set_target..end].contains("delete row.dataset.served;"),
+            "the pick clears the row's served record, or paintModel puts the mark back"
+        );
+        let pick = page
+            .find("async function pickModel(name, route) {")
+            .expect("pickModel");
+        let pick_end = page[pick..].find("\n  }").expect("its end") + pick;
+        assert!(
+            page[pick..pick_end].contains("setModelTarget(target.model, target.route);"),
+            "and the picker path goes through it rather than repainting the label alone"
+        );
+
+        // `#2670`: a tool result whose call is on another page is held, never dropped.
+        assert!(
+            page.contains("const pendingToolResults = new Map();"),
+            "results are buffered by tool_call_id"
+        );
+        assert!(
+            page.contains("pendingToolResults.set(m.tool_call_id, m);"),
+            "the in-order-miss path holds the result"
+        );
+        assert!(
+            page.contains("const waiting = pendingToolResults.get(c.id);"),
+            "and the call's own arrival attaches it"
+        );
+        assert!(
+            page.contains("pendingToolResults.clear();"),
+            "a session change drops what the last one held"
+        );
+
+        // `#2671`: draining the queue must not destroy a draft typed during the run.
+        let drain = page
+            .find("function drainTurnQueue() {")
+            .expect("drainTurnQueue");
+        let drain_end = page[drain..].find("\n  }").expect("its end") + drain;
+        let body = &page[drain..drain_end];
+        assert!(
+            body.contains("const held = {") && body.contains("input.value = held.text;"),
+            "the draft on screen is set aside and put back"
+        );
+    }
+
     /// `#2148`: the probe for a live run is a round trip and `openSession` had no token across it,
     /// so a slow answer drew session A over a pane the person had already moved to B.
     #[test]

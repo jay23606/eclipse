@@ -4132,6 +4132,22 @@
   let tailSeq = -1;           // the last store row drawn from it (-1: nothing yet)
   let tailCount = 0;          // the store's row count for this pane (newest row number + 1)
   const callRows = new Map(); // call id -> {row, seq}, so a resent call updates instead of doubling
+
+  // `#2670`: tool results whose call row has not been drawn yet — the `?limit=` page boundary
+  // splits a message carrying `tool_calls` from the `tool` message that answers it, and replay
+  // reaches the result first. Held by `tool_call_id`; the call's own arrival attaches it.
+  const pendingToolResults = new Map();
+
+  // One place that attaches a stored `tool` message to its call row, so the in-order path and the
+  // out-of-order one cannot drift apart.
+  function applyToolResult(row, m) {
+    if (!row || bodySlot(row, m.tool_call_id, 'diff')) return;
+    attachOutput(row, m.content, m.tool_call_id);
+    // `#2146`: a write whose before-state nobody kept shows its preview and says so, rather
+    // than borrowing the diff's authority for a claim it cannot make (`#1611`). Live draws
+    // that sentence with the result; replay drew the same box without it.
+    if (row.dataset.name === 'write_file') notePreview(row);
+  }
   // `#2525`: a big transcript opens at its last page, not from the top of the store. The pane
   // draws the newest `SESSION_PAGE_ROWS` rows, says whether the store has rows older than the
   // oldest one drawn, and asks for the page above them when the reader nears the top (the same
@@ -4194,16 +4210,25 @@
       if (info.change) applyChange(row, info.change, c.id);
       if (info.file) applyFile(row, info.file);
       callRows.set(c.id, { row, seq: m.seq || 0 });
+      // `#2670`: a result that arrived before this call — an older page drawn later by
+      // `loadOlder`, or a page boundary that split the pair — attaches now, and leaves the map.
+      const waiting = pendingToolResults.get(c.id);
+      if (waiting) {
+        pendingToolResults.delete(c.id);
+        applyToolResult(row, waiting);
+      }
     });
     if (m.role === 'tool') {
       const known = callRows.get(m.tool_call_id);
       const row = known && known.row;
-      if (row && !bodySlot(row, m.tool_call_id, 'diff')) {
-        attachOutput(row, m.content, m.tool_call_id);
-        // `#2146`: a write whose before-state nobody kept shows its preview and says so, rather
-        // than borrowing the diff's authority for a claim it cannot make (`#1611`). Live draws
-        // that sentence with the result; replay drew the same box without it.
-        if (row.dataset.name === 'write_file') notePreview(row);
+      if (row) {
+        applyToolResult(row, m);
+      } else {
+        // `#2670`: the call this result answers is on an older page — the `?limit=` cutoff in
+        // `loadSession` splits a message carrying `tool_calls` from the `tool` message after it.
+        // Dropping the result here left the card permanently blank when `loadOlder()` later drew
+        // the call. Hold it by id and let the call's own arrival attach it.
+        pendingToolResults.set(m.tool_call_id, m);
       }
       return;
     }
@@ -4390,6 +4415,8 @@
     // to the call above it, so it goes behind that row. A turn with three calls is three lines,
     // which is what the terminal prints and what this page is now matching.
     callRows.clear();
+    // `#2670`: and the results held for a call no page has drawn yet belong to the last session.
+    pendingToolResults.clear();
     let oldest = null;
     for (const m of rows) {
       // A newer click can land mid-replay, which is the whole window a long transcript gives it:
@@ -4734,7 +4761,10 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
       const target = { route: data.route || 'default', model: data.model || '' };
-      modelLabel.textContent = modelText(target.model || target.route, target.route);
+      // `#2669`: through `setModelTarget`, which is the one place a pick takes the hop mark and
+      // the fallback tooltip off the pill — this path repainted the label and left the mark, so
+      // a pick after a hopped turn kept saying the old fallback had answered.
+      setModelTarget(target.model, target.route);
       // `#2504`: the row the sidebar holds carries the pin the pill is repainted from — without
       // this, the next repaint (opening the session again, a tick that rebuilds the list) would
       // put the lane default back over the pick. `#2513`: the answer's `target` is the resolved
@@ -5405,7 +5435,15 @@
     modelLabel.title = MODEL_TITLE;
     modelLabel.textContent = modelText(model || route, route);
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
-    if (row) row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
+    if (row) {
+      row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
+      // `#2669`: the same pick takes the hop mark off, as the doc above promises. `paintModel`
+      // only removes the mark when `served.hopped` is false, and `dataset.served` is the row's
+      // record of the *last recorded turn* — a pick does not rewrite that, so the mark came back
+      // on the next repaint (opening the session again, a list tick) and pointed at the fallback
+      // the pick was meant to supersede.
+      delete row.dataset.served;
+    }
   }
 
   // `#2504`, `#2513`: what the pill in the stats row says — the model the *next turn* uses. The
@@ -6095,9 +6133,10 @@
       resetBtn.addEventListener('click', async () => {
         resetBtn.disabled = true;
         try {
-          const r = await fetch('/api/routes/' + encodeURIComponent(route.name) + '/health', {
-            method: 'DELETE',
-          });
+          // `#2668`: through `write`, like every other mutating call in this page — a raw `fetch`
+          // here went out with no `X-Eclipse-CSRF` header, so an embedded pane (`Origin: null`)
+          // got the request refused and the breaker never cleared.
+          const r = await write('DELETE', '/api/routes/' + encodeURIComponent(route.name) + '/health');
           if (r.status === 401) return location.reload();
           if (!r.ok) {
             const data = await r.json().catch(() => ({}));
@@ -7966,6 +8005,15 @@
     const entry = list.shift();
     if (list.length) turnQueues.set(key, list); else turnQueues.delete(key);
     persistTurnQueue(sessionId);
+    // `#2671`: the person may have typed or attached a new draft while the run was in flight. The
+    // queued turn borrows the composer to go out through `submit()`; whatever was on screen is
+    // put aside first and put back the moment `submit()` has claimed the queued payload — a
+    // drain that blanked `input.value`, `pastes` and `attached` lost an unsent draft silently.
+    const held = {
+      text: input.value,
+      attached: attached.slice(),
+      pastes: pastes.slice(),
+    };
     input.value = entry.text || '';
     pastes.length = 0;
     renderPastes();
@@ -7975,7 +8023,21 @@
     sizeComposer();
     paintTurnQueue(sessionId);
     drainingQueue = true;
-    Promise.resolve(submit()).finally(() => { drainingQueue = false; });
+    Promise.resolve(submit()).finally(() => {
+      drainingQueue = false;
+      // Only if the queued turn actually went out; `submit` empties the composer on success, so
+      // a draft that is still sitting there is the held one's, not the submission's.
+      if (!input.value.trim() && !attached.length) {
+        input.value = held.text;
+        attached.length = 0;
+        attached.push(...held.attached);
+        pastes.length = 0;
+        pastes.push(...held.pastes);
+        renderAttached();
+        renderPastes();
+        sizeComposer();
+      }
+    });
   }
 
   const attached = [];
