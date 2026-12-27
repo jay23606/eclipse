@@ -17,16 +17,14 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.20**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). The whole-tree `audit-0.38.19` batch: 64
-  findings fixed and closed, plus the two filed while the batch ran (`#2678`, `#2679`). No feature
-  and no new key — the config shape does not move: **36**. The sharpest of them are a shell command
-  before `sudo` no longer receiving the password (`#2621`), route health read-modify-written under
-  one lock (`#2637`), the readout and the model picker following the session's pin (`#2655`,
-  `#2669`), and a copy verb on every text surface the dashboard draws (`#2678`).
+- **0.39.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). Three of the six context-hygiene issues:
+  a tool answer past `tools.max_output_bytes` spilled to a file the cut text names (`#2685`), an
+  over-budget picture re-encoded smaller before its pixels are given up (`#2687`), and a
+  deterministic prune before the planner (`#2683`). Config shape **37** (`context.prune`).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v36** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v37** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -70,6 +68,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.39.0** | Three of the six context-hygiene issues. A tool answer past `tools.max_output_bytes` is written whole to `<state_dir>/tool-output/<session>/<fingerprint>.txt` and the cut text names the file (`#2685`); an over-budget picture is re-encoded smaller — 1536/1024/768 px, cached by content fingerprint, mime read off the new bytes — before eviction retires it to its description (`#2687`); and a deterministic prune shortens old tool results before the planner compiles the middle away, every stub naming its spill file and its `[#N]` row (`#2683`) — config shape goes to **37** (`context.prune`) |
 | **0.38.20** | The whole-tree `audit-0.38.19` batch: 64 findings fixed and closed plus the two filed while the batch ran. A shell command before `sudo` no longer receives the password (`#2621`); route health is read-modify-written under one lock so two concurrent runs cannot skip a ladder rung (`#2637`); an off-chain pinned route records its failures (`#2614`) and a fallback hop's readings describe the route that answered (`#2615`); the TUI readout and the dashboard's model picker follow the session's pin (`#2655`, `#2656`, `#2669`); the dashboard gains a copy verb on its file cards, tool rows and pane preview behind one clipboard helper (`#2678`); the gateway settles without waiting out `PROGRESS_SETTLE` (`#2641`), honours `/stop` over a queued steer (`#2642`) and refuses an upgrade interval past the clock (`#2646`); the docs stop recommending `git` and `find` as allowlist entries (`#2665`, `#2676`) — config shape does not move (**36**) |
 | **0.38.19** | A repair release in three parts: `context show -s` prints the tool-spec, history and system-prompt estimates it was already summing, with a share each (`#2610`); `shell_allowlist` refuses to load when it names an interpreter or any other program whose flags are a command (`#2609`); and a route that failed stays benched across runs, with a cooling-off ladder, a per-reason TTL, a terminal state apart from a temporary one and a billing taxonomy that makes a 402 hop (`#2608`) |
 | **0.38.18** | A file a reply handed over on its `MEDIA:` line is servable wherever its lane wrote it: the store records the delivered paths beside `sessions.db` and the dashboard's fs read routes accept them, so a rendered clip streams and downloads instead of drawing a dead card (`#2602`); the download route's 64 MiB refusal names `/api/fs/stream`, which the Android app now fetches a delivered clip from in `Range` chunks (`#2603`) |
@@ -120,7 +119,14 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.20 is released**: the whole-tree `audit-0.38.19` batch — 64 findings fixed and closed, plus
+**0.39.0 is released**: three of the six context-hygiene issues — a tool answer past
+`tools.max_output_bytes` is spilled to a file the cut text names (`#2685`); an over-budget picture
+is re-encoded smaller before its pixels are given up (`#2687`); and a deterministic prune shortens
+old tool results before the planner compiles the middle away (`#2683`) — config shape **37**
+(`context.prune`). The remaining three of that batch are still open: the message-count rail
+(`#2688`), the warm-cache gate on compaction (`#2684`) and a learned price per picture (`#2686`).
+
+**0.38.20 was released**: the whole-tree `audit-0.38.19` batch — 64 findings fixed and closed, plus
 the two filed while the batch ran. A shell command before `sudo` no longer receives the password;
 route health is read-modify-written under one lock; the TUI readout and the dashboard's model
 picker follow the session's pin; the dashboard gains one clipboard helper and a copy verb on every

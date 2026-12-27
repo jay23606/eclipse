@@ -940,6 +940,7 @@ pub fn about(path: &str) -> &'static str {
         ("context.judge_timeout_secs", "Timeout in seconds for judge calls (compaction, `/goal`, `/loop --until`); 0 is read as 1"),
         ("context.protect_last_n", "Turns kept verbatim at the tail; 0 is read as 1"),
         ("context.protect_last_tokens", "Tokens the verbatim tail may spend; unset = a quarter of the window, 0 = no budget (a turn count bounds it)"),
+        ("context.prune", "Shorten old tool results before the planner compiles the middle away: no handoff, no prefix rewrite, every stub names a spill file; false = off"),
         ("context.window_tokens", "Model window in tokens for `compact_at` (skips endpoint probe when set); 0 = use advertised window or none; `provider.context_budget_tokens` overrides"),
         // [gateway]
         ("gateway.api_session_ttl_hours", "Hours to keep sessions created by `POST /v1/chat/completions` before sweeping; 0 = keep forever"),

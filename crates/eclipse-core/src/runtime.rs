@@ -663,6 +663,10 @@ pub struct Agent {
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
+    /// The deterministic prune stage that runs before the planner (`#2683`): whether it is on, the
+    /// floors a pass must clear, and how many turns at the end are out of reach. `enabled = false`
+    /// is exactly the behaviour before the key existed.
+    prune: crate::prune::PruneConfig,
     /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
     /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
     protect_last_tokens: Option<usize>,
@@ -677,6 +681,9 @@ pub struct Agent {
     /// are sent as their description instead of their bytes (`#2530`). Defaults to
     /// [`crate::context::REQUEST_BODY_BUDGET_BYTES`]; 0 turns it off.
     body_budget: usize,
+    /// The re-encoder that shrinks an over-budget picture instead of retiring its pixels (`#2687`).
+    /// Held rather than built per turn so its helper probe and its cache are paid once.
+    reencoder: crate::attachments::Reencoder,
     /// What the endpoint said it can hold, or 0 for "it did not say". Written by whoever
     /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
     /// the rail and the readout can never disagree.
@@ -1392,11 +1399,13 @@ impl Agent {
             diagnostics_budget: crate::diagnostics::RUN_END_BUDGET,
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            prune: crate::prune::PruneConfig::default(),
             protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
             handoff_chars: 12_000,
             body_budget: crate::context::REQUEST_BODY_BUDGET_BYTES,
+            reencoder: crate::attachments::Reencoder::new(None),
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             refused_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1805,6 +1814,10 @@ impl Agent {
             judge_timeout_secs: self.judge_timeout.as_secs(),
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
+            // Not this call's business: `context_budget` asks a policy for its rail, and the prune
+            // is a separate stage. Naming it keeps the initialiser exhaustive, so a new key is a
+            // compile error here rather than a silent default.
+            prune: self.prune.enabled,
         };
         policy.budget_reserving(self.context_window(), self.reply_reservation())
     }
@@ -2139,6 +2152,13 @@ impl Agent {
         self.protect_last_n = protect_last_n;
         self.window_tokens = window_tokens;
         self.handoff_chars = handoff_chars;
+        self
+    }
+
+    /// The prune stage's policy (`#2683`). Set from `[context]` by whoever built the agent, so the
+    /// shipped key and the planner's behaviour cannot disagree.
+    pub fn with_prune(mut self, prune: crate::prune::PruneConfig) -> Self {
+        self.prune = prune;
         self
     }
 
@@ -2639,6 +2659,14 @@ impl Agent {
     /// one so a picture that is worth a few kilobytes can prove the pass.
     pub fn with_body_budget(mut self, bytes: usize) -> Self {
         self.body_budget = bytes;
+        self
+    }
+
+    /// Where the re-encoded copies of over-budget pictures are cached (`#2687`), and which helper
+    /// does the re-encoding. `None` leaves the re-encoder to probe and to keep nothing, which is
+    /// what a hand-built agent gets.
+    pub fn with_reencoder(mut self, reencoder: crate::attachments::Reencoder) -> Self {
+        self.reencoder = reencoder;
         self
     }
 
@@ -3873,6 +3901,13 @@ impl Agent {
         // `#1315`: the tail's size, as well as its turn count. Passed here rather than read in the
         // loop, so the value the plan used and the value a read-out names are the same one.
         .with_tail_budget(cfg.context.protect_last_tokens)
+        // `#2683`: the prune's own floors, plus the tail count the planner and the prune share —
+        // one number, so a turn the planner keeps verbatim is never one the prune rewrote.
+        .with_prune(crate::prune::PruneConfig {
+            enabled: cfg.context.prune,
+            protect_last_n: cfg.context.protect_last_n,
+            ..crate::prune::PruneConfig::default()
+        })
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -3907,7 +3942,13 @@ impl Agent {
             indicator: cfg.memory.bank_recall_indicator,
         })
         .with_sight(cfg.vision.clone(), sight)
-        .with_tool_images(cfg.provider.tool_images);
+        .with_tool_images(cfg.provider.tool_images)
+        // `#2687`: re-encoded pictures are cached under the state directory, so a second request
+        // with the same picture does not re-encode it again — the send path rebuilds the request
+        // from the store every turn, and a picture re-encoded on every turn would dissolve.
+        .with_reencoder(crate::attachments::Reencoder::new(
+            cfg.state_dir(env).ok().map(|dir| dir.join("reencoded")),
+        ));
         // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
         // reaches every subagent and flare — and a pin bounds them the way `--route` does.
         let agent = agent.with_route_override(Arc::clone(&route_cell));
@@ -4021,6 +4062,18 @@ impl Agent {
             "no state directory, so an attached picture cannot be kept — set `[attachments] dir` \
              or `ECLIPSE_HOME`"
                 .to_string()
+        })
+    }
+
+    /// Where an over-cap tool answer's whole text is kept for this session (`#2685`).
+    ///
+    /// `<state_dir>/tool-output/<session>`, which `config::read_roots` makes readable so
+    /// `read_file` opens the path the cut text names. `None` when there is no state directory to
+    /// write into: the cut text then keeps today's marker and claims nothing about a file.
+    fn tool_spill(&self, session: &str) -> Option<crate::tools::Spill> {
+        self.state_dir.as_ref().map(|dir| crate::tools::Spill {
+            root: dir.join("tool-output"),
+            session: session.to_string(),
         })
     }
 
@@ -4227,7 +4280,14 @@ impl Agent {
                 }
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
-            let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+            // `#2685`: over the cap, the whole answer is spilled to a file first and the cut text
+            // names it, so the model can read the rest instead of re-running the command.
+            let spill = self.tool_spill(id);
+            let output = crate::tools::truncate_spilling(
+                output,
+                self.tools.max_output_bytes(),
+                spill.as_ref(),
+            );
             let output = self.tools.lsp_attach(output);
             // `#1916`: the same plan `drive` applies. A replayed call's picture is stored on this
             // path too, and a picture this model cannot see would fail every later turn.
@@ -6203,11 +6263,11 @@ impl Agent {
                 Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
                 None => system.clone(),
             };
-            let mut windows = if recovery.is_some()
+            let forced_now = recovery.is_some()
                 || self
                     .compact_forced
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            let mut windows = if forced_now {
                 // `#2582`: a refused request is re-planned as a forced one for this turn only —
                 // `compact_forced` is `/compress`, process-wide and permanent, and a refusal is
                 // neither.
@@ -6227,6 +6287,60 @@ impl Agent {
                     self.tail_budget(),
                 )
             };
+            // `#2683`: the rung between "the history fits" and "compile the whole middle away".
+            // When the planner wants to drop something — or a compaction was forced — the
+            // deterministic prune runs first and hands the planner a smaller history: no model
+            // call, no handoff, and the request's prefix stays as it was. Only when the rail is
+            // actually crossed, because a prune of a history that fits takes pictures and head/tail
+            // windows away for nothing.
+            let mut pruned_history: Option<Vec<Message>> = None;
+            if self.prune.enabled && (forced_now || windows.drops_anything()) && !history.is_empty()
+            {
+                let spill = self.tool_spill(session_id);
+                let wrote = |text: &str, _seq: Option<u64>| -> Option<String> {
+                    spill
+                        .as_ref()
+                        .and_then(|s| s.write(text))
+                        .map(|path| path.display().to_string())
+                };
+                let (smaller, done) = crate::prune::prune(&history, &self.prune, &wrote);
+                if !done.is_empty() {
+                    let replanned = if forced_now {
+                        crate::context::plan_forced(
+                            &system,
+                            &smaller,
+                            self.protect_last_n,
+                            self.tail_budget(),
+                        )
+                    } else {
+                        crate::context::plan_windows(
+                            &system,
+                            &smaller,
+                            self.context_budget(),
+                            spec_tokens,
+                            self.protect_last_n,
+                            self.tail_budget(),
+                        )
+                    };
+                    tracing::info!(
+                        session = %session_id,
+                        turn = turn + 1,
+                        reclaimed = done.reclaimed,
+                        duplicates = done.duplicates,
+                        arguments_cut = done.arguments_cut,
+                        results_stubbed = done.results_stubbed,
+                        pictures_retired = done.pictures_retired,
+                        still_dropping = replanned.drops_anything(),
+                        "the context prune shortened the history before the planner saw it"
+                    );
+                    pruned_history = Some(smaller);
+                    windows = replanned;
+                }
+            }
+            // Everything that reads the history the plan was made against reads this one, so a
+            // pruned request and its `Windows` indices cannot disagree. A separate name rather than
+            // a shadow: `history` is still the transcript, and the round below pushes to it.
+            let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
             let mut trimmed = windows.dropped;
             let mut note = None;
             let mut memory_status = MemoryStatus::NotUsed;
@@ -6235,7 +6349,7 @@ impl Agent {
                 let (n, j, m) = self
                     .compiled_note(
                         Some(session_id),
-                        &history,
+                        planned,
                         windows.dropped(),
                         trimmed,
                         cancel,
@@ -6245,8 +6359,7 @@ impl Agent {
                 memory_status = m;
                 note = Some(n);
             }
-            let mut messages =
-                crate::context::assemble(&system, &history, windows, note.as_deref());
+            let mut messages = crate::context::assemble(&system, planned, windows, note.as_deref());
 
             // Let the hooks shape this turn's request. A patch is not sticky: this fires again
             // on the next turn and produces a fresh answer, which is why a hook that sets
@@ -6320,7 +6433,7 @@ impl Agent {
             // re-trim of the store's history would be discarded in the same breath.
             let mut refits = 0;
             while patch.history.is_none() && refits < 2 {
-                let Some(tighter) = self.retrim_for_overflow(&system, &history, windows, sent)
+                let Some(tighter) = self.retrim_for_overflow(&system, planned, windows, sent)
                 else {
                     break;
                 };
@@ -6339,7 +6452,7 @@ impl Agent {
                 judgement = j;
                 memory_status = m;
                 let mut rebuilt =
-                    crate::context::assemble(&system, &history, windows, note.as_deref());
+                    crate::context::assemble(&system, planned, windows, note.as_deref());
                 apply_patch(&mut rebuilt, &patch);
                 // A picture the first pass described is answered from the run's cache, so the
                 // second pass costs nothing the first one did not already pay for.
@@ -6362,6 +6475,25 @@ impl Agent {
             // refused with a 413 no retry can pass. Here the request is measured as bytes, after
             // every edit to it, and the older tool pictures go out as their description until it
             // fits. Send-path only: the store keeps every picture.
+            // `#2687`: the same ceiling, and a cheaper first attempt — the same pictures, smaller.
+            // Losing the pixels is the most expensive thing this path can do, so the re-encode runs
+            // first and eviction stays the backstop under it.
+            let reencoder = &self.reencoder;
+            let reencoded = crate::context::reencode_older_pictures(
+                &mut messages,
+                self.body_budget,
+                crate::context::PICTURE_FLOOR,
+                &|url, step| reencoder.shrink(url, step),
+            );
+            if reencoded.pictures > 0 {
+                tracing::info!(
+                    session = %session_id,
+                    turn = turn + 1,
+                    pictures = reencoded.pictures,
+                    bytes = reencoded.bytes,
+                    "older pictures re-encoded smaller to fit the request body budget"
+                );
+            }
             let evicted = crate::context::evict_older_pictures(
                 &mut messages,
                 self.body_budget,
@@ -6528,6 +6660,25 @@ impl Agent {
                             Some(cap) => (cap * 7 / 10).max(non_picture),
                             None => non_picture.max(1),
                         };
+                        // `#2687`: the cheapest way to get under the cap is the same pictures
+                        // smaller, so the re-encode is tried before the pixels are given up.
+                        let reencoder = &self.reencoder;
+                        let reencoded = crate::context::reencode_older_pictures(
+                            &mut messages,
+                            budget,
+                            0,
+                            &|url, step| reencoder.shrink(url, step),
+                        );
+                        if reencoded.pictures > 0 {
+                            tracing::info!(
+                                session = %session_id,
+                                turn = turn + 1,
+                                pictures = reencoded.pictures,
+                                bytes = reencoded.bytes,
+                                "a 413 re-encoded older pictures and the turn is sent again"
+                            );
+                            continue;
+                        }
                         let evicted =
                             crate::context::evict_older_pictures(&mut messages, budget, 0);
                         if evicted.pictures > 0 {
@@ -7320,7 +7471,14 @@ impl Agent {
                 // `#414`: the cap is applied after the hooks, never before — a key that ends at
                 // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
                 // let its prefix through. See `dispatch_scoped`.
-                let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+                // `#2685`: and over the cap the whole answer is spilled to a file the cut text
+                // names, so the model reads the rest instead of re-running the command.
+                let spill = self.tool_spill(session_id);
+                let output = crate::tools::truncate_spilling(
+                    output,
+                    self.tools.max_output_bytes(),
+                    spill.as_ref(),
+                );
                 // `#1621`: a language server's verdict that missed the write's own 80 ms budget is
                 // delivered here, on the next result the model reads, never as a wait.
                 let output = self.tools.lsp_attach(output);
@@ -12437,6 +12595,110 @@ mod tests {
         }
     }
 
+    /// `#2685`: the answer the model reads is cut at `max_output_bytes` but names the file holding
+    /// the rest, and that file is inside the read roots so `read_file` opens it. Asserted on the
+    /// stored tool result, which is exactly what the model is handed.
+    #[tokio::test]
+    async fn an_over_cap_tool_answer_names_a_file_that_a_reader_can_open() {
+        use crate::tools::{Tool, ToolError, ToolOutput};
+
+        struct Loud;
+        #[async_trait]
+        impl Tool for Loud {
+            fn name(&self) -> &str {
+                "loud"
+            }
+            fn description(&self) -> &str {
+                "say a lot"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<ToolOutput, ToolError> {
+                Ok(ToolOutput {
+                    text: "line of output\n".repeat(400),
+                    images: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        let cfg = ToolsConfig {
+            max_output_bytes: 512,
+            ..ToolsConfig::default()
+        };
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(Loud), Policy::Allow);
+
+        let provider = Scripted::new(vec![
+            tool_call("c1", "loud", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            // The same directory `Config::state_dir` answers for `HOME = home`, which is what the
+            // read roots below are computed from.
+            Some(home.join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "say a lot", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+        let saved = a.store().load(&run.session_id).unwrap();
+        let text = saved
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .and_then(|m| m.content.clone())
+            .expect("the tool result is stored");
+        assert!(text.len() <= 512, "{} bytes: {text:?}", text.len());
+        let named = text
+            .rsplit("are in ")
+            .next()
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("the cut text names the spill file");
+        assert_eq!(
+            std::fs::read_to_string(named).unwrap(),
+            "line of output\n".repeat(400),
+            "the file holds the whole answer"
+        );
+        // And it is a directory a reader may open, not one the model is told about and cannot read.
+        let cfg = crate::config::Config::default();
+        let env = |k: &str| match k {
+            "HOME" => Some(home.display().to_string()),
+            _ => None,
+        };
+        assert!(
+            cfg.read_roots(&env)
+                .iter()
+                .any(|root| std::path::Path::new(named).starts_with(root)),
+            "the spill directory is a read root: {:?}",
+            cfg.read_roots(&env)
+        );
+    }
+
     /// `#1916`: a picture a *tool* returned was stored without asking `sight_plan`, so on a model
     /// that cannot see and with no describe route the image-bearing message reached the store and
     /// every later turn in that session failed with `Error::Vision` — the `#360` poisoning, on the
@@ -13248,6 +13510,12 @@ mod tests {
         let a = a.with_context_budget(
             crate::context::estimate_text_tokens(&specs) + 8 + 1000 + 1200 + 300,
         );
+        // `#2683`: what this test asserts is the *handoff's* record, so the prune — which shortens
+        // the same history with no handoff at all — is off. That is what the key is for.
+        let a = a.with_prune(crate::prune::PruneConfig {
+            enabled: false,
+            ..crate::prune::PruneConfig::default()
+        });
         let events = Mutex::new(Vec::new());
         let run = a
             .run(
@@ -18144,6 +18412,119 @@ memory = {memory:?}
         assert!(text.contains("[shot.png (image/png)]"), "{text}");
     }
 
+    /// `#2687`: the request over the body budget keeps its pictures — re-encoded smaller — rather
+    /// than losing them to their descriptions. Asserted on the body the provider was sent, so a
+    /// turn that evicted instead is red.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_over_the_body_budget_re_encodes_the_picture_instead_of_evicting_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        // A stand-in `magick`: writes one fixed small PNG whatever it is handed, so the re-encode
+        // is real work on real bytes with no ImageMagick on the box the test runs on.
+        let small = crate::attachments::tests::png(8, 8, [10, 20, 30]);
+        let source = dir.path().join("small.png");
+        std::fs::write(&source, &small).unwrap();
+        let script = dir.path().join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ninstall -m 0644 '{}' \"$last\"\n",
+                source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A picture with real PNG bytes behind it: `#2687` decodes the data URL to re-encode it, so
+        // a base64 string that is not a picture would fall back to eviction and prove nothing.
+        struct PngShot;
+        #[async_trait]
+        impl crate::tools::Tool for PngShot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "take a picture"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<crate::tools::ToolOutput, crate::tools::ToolError>
+            {
+                let big = crate::attachments::tests::png(300, 300, [200, 30, 40]);
+                Ok(crate::tools::ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        crate::message::data_url("image/png", &big),
+                    )],
+                })
+            }
+        }
+
+        let cfg = ToolsConfig::default();
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(PngShot), Policy::Allow);
+
+        let provider = Scripted::seeing(vec![
+            tool_call("c1", "shot", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_body_budget(200_000)
+        .with_reencoder(
+            crate::attachments::Reencoder::new(Some(home.join("reencoded")))
+                .with_helper(Some(crate::attachments::Helper::Magick(script))),
+        );
+
+        let run = a
+            .run(None, "take a picture", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        let tool = seen[1]
+            .iter()
+            .find(|m| m.role == crate::message::Role::Tool)
+            .expect("the tool result is in the request");
+        assert!(
+            !tool.images.is_empty(),
+            "the picture is still sent as pixels, re-encoded smaller: {:?}",
+            tool.content
+        );
+        assert!(
+            tool.images[0].url.len() < 100_000,
+            "the re-encoded picture is smaller: {} bytes",
+            tool.images[0].url.len()
+        );
+        assert_eq!(
+            tool.images[0].mime, "image/png",
+            "the mime follows the bytes the helper wrote"
+        );
+    }
+
     /// `#2530`: the endpoint answers 413 for the body, the retry sends the picture as its
     /// description, and the turn lands — the session that used to be stuck for good answers.
     #[tokio::test]
@@ -18330,6 +18711,33 @@ memory = {memory:?}
         }
     }
 
+    /// Like `Blob`, but each answer is its own text — so the prune's stub pass is what shortens the
+    /// history rather than its dedup pass.
+    struct DistinctBlob;
+
+    #[async_trait]
+    impl crate::tools::Tool for DistinctBlob {
+        fn name(&self) -> &str {
+            "blob"
+        }
+        fn description(&self) -> &str {
+            "return a large, distinct result"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            let i = args
+                .get("i")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            Ok(format!("result {i}: {}", "b".repeat(3_000)))
+        }
+    }
+
     /// An agent over `provider` with `Blob` registered, planning at most `protect` turns verbatim
     /// and with no window known — so nothing is planned until a refusal makes it.
     fn blob_agent(provider: Arc<dyn ChatProvider>, dir: &std::path::Path, max: usize) -> Agent {
@@ -18360,6 +18768,96 @@ memory = {memory:?}
                 ))
             })
             .collect()
+    }
+
+    /// `#2683`: a history over the rail with reclaimable tokens in old tool results is served
+    /// pruned at the plan site — no handoff compiled, no `ContextTrimmed` event, and the request the
+    /// provider was sent is smaller than the transcript it was built from.
+    #[tokio::test]
+    async fn a_history_over_the_rail_is_pruned_at_the_plan_site_with_no_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        // Six blob turns, then the answer: enough old tool results for the prune to shorten.
+        let mut script = blob_steps(6);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        // A blob with distinct output per call, so pass 3 (the stub) is what fires rather than
+        // pass 1 (dedup of six identical results).
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        reg.register(Arc::new(DistinctBlob), Policy::Allow);
+        let mut a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            8,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        // A rail the transcript crosses but the pruned history does not: six 3 000-char results are
+        // ~4 700 estimated tokens with the framing, against a rail of 4 340; stubbed, the same
+        // history is ~2 750 and fits, so the plan drops nothing and the whole pruned history is
+        // what the provider is sent. `protect_last_n` is 6 so the planner is allowed to keep every
+        // step — with a smaller tail it would drop them for its own reason and hide the prune.
+        a = a.with_context_policy(0.7, 6, 6_200, 6_000);
+        a = a.with_prune(crate::prune::PruneConfig {
+            protect_last_n: 6,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..crate::prune::PruneConfig::default()
+        });
+        // A state directory, so the stub's spill really lands: a prune with nowhere to point leaves
+        // the result whole, which is the fallback this test is not about.
+        a = a.with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            Some(dir.path().join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the answering request");
+        let stubbed = last
+            .iter()
+            .filter(|m| {
+                m.role == Role::Tool
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|t| t.contains("cut by the context prune"))
+            })
+            .count();
+        assert!(
+            stubbed > 0,
+            "no result was stubbed by the prune at the plan site: {:?}",
+            last.iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m
+                    .content
+                    .as_deref()
+                    .map(|t| t.chars().take(60).collect::<String>()))
+                .collect::<Vec<_>>()
+        );
+        // The stub names a file that exists, so the `[#N]`-and-spill promise holds.
+        let text = last
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.content.as_deref())
+            .find(|t| t.contains("cut by the context prune"))
+            .expect("a stubbed result");
+        let named = text
+            .rsplit("the whole text is in ")
+            .next()
+            .and_then(|rest| rest.split(" and row").next())
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("the stub names the spill file");
+        assert!(
+            std::path::Path::new(named).is_file(),
+            "the stub names a file that exists: {named}"
+        );
     }
 
     /// `#2582`: the request is refused as over the endpoint's window, the same turn is planned

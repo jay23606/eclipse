@@ -4002,6 +4002,33 @@ writes a row in the store the session already owns and `docs` reads the manual t
 the config, so a gate would have nothing to refuse — and a preset that forgot to allow either
 would silently break a list or a citation the model relies on.
 
+### When a tool answer is longer than the cap
+
+`[tools] max_output_bytes` (32768 by default) is still the ceiling on what the model reads, but no
+longer the ceiling on what the tool said (`#2685`). An answer over the cap is written **whole** to
+`~/.eclipse/state/tool-output/<session>/<fingerprint>.txt` first, and the cut text names that file:
+
+```
+…first 32 KiB of the run…
+[output truncated: the whole 148231 bytes are in
+ /home/you/.eclipse/state/tool-output/s-4f1a/6d5e0c9b2a7f4e11.txt — read_file opens it]
+```
+
+So the rest of a `cargo test` run or a build log is one `read_file` away instead of a second
+execution — and a second approval card, under `shell = "ask"`.
+
+- **The path in the notice is one `read_file` can open.** `<state_dir>/tool-output` is a read root.
+- **The same answer twice is one file.** The name is an FNV-1a fingerprint of the text, so re-running
+  an identical command costs nothing extra on disk.
+- **The directory bounds itself**: at most 256 files and 32 MiB across every session, oldest dropped
+  first, and never the file just named.
+- **A spill that cannot be written changes nothing.** The answer then carries the plain
+  `[output truncated]` marker with no path in it, and the turn does not fail — a tool answer never
+  fails because a spill failed. `max_output_bytes = 0` writes nothing either.
+- **Not spilled**: `plan`, `cronjob_manage list` and `skill_view`. Those three build a readout of
+  their own and cap it on a line boundary before the registry sees it (`#2014`); asking again with a
+  narrower request is the recovery, and there is no command output to lose.
+
 ### A plan the session keeps
 
 On a job with eight steps the steps used to exist only as sentences in the transcript, and the
@@ -5988,11 +6015,28 @@ The window is not the only ceiling a request has to fit. A provider also caps th
 request, and a picture is 900 estimated tokens against about a megabyte of body, so a long session
 of screenshots can sit at a fifth of the window and still be too large for the endpoint — which
 answers HTTP 413, and used to answer it on `Continue` too. Past a 24 MB estimated body the older
-tool pictures go out as their description instead of their bytes — their name, media type and what
-a seeing model said about them — oldest first, the newest three staying whole; a picture you
+tool pictures are first **re-encoded smaller** (`#2687`): the same pictures, at a lower quality and
+size (1536/1024/768 px, JPEG at q80), so the model still sees them instead of reading a description
+of what it can no longer see. Re-encoding needs ImageMagick, Pillow or ffmpeg on the machine; with
+none of the three it is skipped silently and the next paragraph is what happens. What is left over
+the cap then goes out as its description instead of its bytes — name, media type and what a seeing
+model said about it — oldest first, the newest three staying whole; a picture you
 attached yourself is never rewritten, and the transcript keeps every picture. A 413 that arrives
 anyway costs one retry with the older pictures retired, planned against 70 % of the cap when the
 answer named one, and the refusal names the size that was sent, the cap and what was done about it.
+
+Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
+`[context] prune`, on by default). Between "the history fits" and "compile the middle away" there
+used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.
+The prune shortens the history first, with no model call and no handoff, in four passes: byte-identical
+tool results are back-referenced to the newest copy; an oversized `tool_calls[].function.arguments`
+is cut; an old tool result past 400 estimated tokens is stubbed to its head and tail; older picture
+payloads are retired all but the newest three. **Every stub names the spill file it wrote and the
+`[#N]` row**, so nothing omitted is lost, and a spill that cannot be written leaves that result
+whole. The newest `protect_last_n` turns — or the newest step, in a one-turn marathon — are never
+touched at any setting, a prune that reclaims less than 500 estimated tokens does not happen at all
+(so a warm prefix cache is not rewritten for noise), and `prune = false` restores the behaviour
+before the key existed.
 
 A run that is **one prompt** — a single message followed by many tool calls — has no turn boundary
 to cut at, and compaction cuts between *steps* (an assistant message with its tool results) instead,

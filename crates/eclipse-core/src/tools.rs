@@ -1519,11 +1519,20 @@ impl ToolRegistry {
 /// added after the cut, so an answer could come back `max + 19` bytes — over the ceiling this
 /// function promises and `docs/TECHNICAL.md` repeats. A `max` too small to hold the marker has no
 /// room to reserve and keeps the old cut, which is a cap nobody can mean.
-pub fn truncate(mut s: String, max: usize) -> String {
+pub fn truncate(s: String, max: usize) -> String {
+    truncate_with(s, max, TRUNCATION_MARKER)
+}
+
+/// Truncate to `max` bytes with `marker` counted inside the cap, noting the cut.
+///
+/// `#2009`: the notice is paid for out of the same ceiling it announces, so a cut answer is never
+/// longer than the `max` it was given. Separate from [`truncate`] because `#2685` gives the notice
+/// a second wording — one that names the file holding the rest.
+fn truncate_with(mut s: String, max: usize, marker: &str) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut cut = match max.checked_sub(TRUNCATION_MARKER.len()) {
+    let mut cut = match max.checked_sub(marker.len()) {
         Some(room) => room,
         None => max.min(s.len()),
     };
@@ -1540,8 +1549,112 @@ pub fn truncate(mut s: String, max: usize) -> String {
         cut = floor + at;
     }
     s.truncate(cut);
-    s.push_str(TRUNCATION_MARKER);
+    s.push_str(marker);
     s
+}
+
+/// Where the whole text of an over-cap tool answer is kept (`#2685`).
+///
+/// The cap on what the model reads is not a cap on what the tool said: a `cargo test` run cut at
+/// 32 KiB left the model guessing at the rest, and its only recourse was a second execution with a
+/// narrower filter — a second approval card under `shell = "ask"` and, for a build log, not cheap.
+/// So the rest goes to a file and the cut text names it. `read_file` opens the path because the
+/// directory is a read root (`config::read_roots`).
+///
+/// The file is named by the *content* ([`crate::memory_bank::fingerprint`]), so the same answer
+/// twice is one file rather than two, and a re-run of the same call costs nothing extra.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spill {
+    /// The directory every session's spill files live under — `<state_dir>/tool-output`.
+    pub root: std::path::PathBuf,
+    /// The session the answer belongs to, one directory each.
+    pub session: String,
+}
+
+/// How many spill files the whole directory may hold before the oldest is dropped (`#2685`).
+const SPILL_KEEP_FILES: usize = 256;
+
+/// How many bytes the whole spill directory may hold before the oldest is dropped (`#2685`).
+const SPILL_KEEP_BYTES: u64 = 32 * 1024 * 1024;
+
+impl Spill {
+    /// The file one answer's whole text goes to: `<root>/<session>/<fingerprint>.txt`.
+    pub fn path(&self, text: &str) -> std::path::PathBuf {
+        let segment: String = self
+            .session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let segment = if segment.is_empty() {
+            "unknown".to_string()
+        } else {
+            segment
+        };
+        self.root.join(segment).join(format!(
+            "{:016x}.txt",
+            crate::memory_bank::fingerprint(text)
+        ))
+    }
+
+    /// Write `text` whole and answer the file that holds it.
+    ///
+    /// `None` when the write failed: the caller then sends today's marker and claims nothing about
+    /// a file that does not exist. A tool answer never fails because a spill failed.
+    pub fn write(&self, text: &str) -> Option<std::path::PathBuf> {
+        let path = self.path(text);
+        let dir = path.parent()?.to_path_buf();
+        std::fs::create_dir_all(&dir).ok()?;
+        if !path.is_file() {
+            std::fs::write(&path, text).ok()?;
+        }
+        sweep_spill(&self.root, &path);
+        Some(path)
+    }
+}
+
+/// Bound the spill directory: at most [`SPILL_KEEP_FILES`] files and [`SPILL_KEEP_BYTES`] bytes
+/// across every session, oldest dropped first and the file just named never one of them.
+///
+/// A directory that only grows is its own problem. The sweep is shared with the re-encode cache
+/// (`#2687`) — one implementation, so the two directories cannot drift apart in what they keep.
+fn sweep_spill(root: &std::path::Path, keep: &std::path::Path) {
+    crate::attachments::sweep_files(root, SPILL_KEEP_FILES, SPILL_KEEP_BYTES, keep);
+}
+
+/// Truncate to `max` bytes, naming in the cut text the file that holds what was cut (`#2685`).
+///
+/// The whole pre-cut string is written to `spill` first, so the path the notice names is one that
+/// holds everything the model did not read. If there is no spill directory, or the write fails, the
+/// answer is byte-for-byte what [`truncate`] has always given: the marker alone, no path, no error
+/// in the turn. A notice too long to fit inside the cap it announces falls back to the marker.
+pub fn truncate_spilling(s: String, max: usize, spill: Option<&Spill>) -> String {
+    if s.len() <= max {
+        return s;
+    }
+    let Some(spill) = spill else {
+        return truncate(s, max);
+    };
+    let path = spill.path(&s);
+    let note = format!(
+        "\n[output truncated: the whole {} bytes are in {} — read_file opens it]",
+        s.len(),
+        path.display()
+    );
+    // A notice that leaves no room for text is not a notice: the cap wins, and the marker is what
+    // a path longer than `max` gets.
+    if note.len() + 16 > max {
+        return truncate(s, max);
+    }
+    if spill.write(&s).is_none() {
+        return truncate(s, max);
+    }
+    truncate_with(s, max, &note)
 }
 
 /// Cap a tool's own answer at `max` bytes, cutting on a line boundary and noting the cut.
@@ -4937,6 +5050,92 @@ mod tests {
         assert!(
             !cut.contains("tail"),
             "and the fragment past the cut is gone"
+        );
+    }
+
+    /// `#2685`: an answer over the cap arrives with a line naming where the rest is, and that path
+    /// holds the entire uncut output. Asserted on the file's bytes, so deleting the write is a red
+    /// test rather than a silent pass.
+    #[test]
+    fn an_over_cap_answer_is_spilled_to_a_file_the_cut_text_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            root: dir.path().join("tool-output"),
+            session: "s1".into(),
+        };
+        let whole = format!("{}\nlast line\n", "body ".repeat(500));
+        let cut = truncate_spilling(whole.clone(), 512, Some(&spill));
+        assert!(cut.len() <= 512, "{} bytes: {cut:?}", cut.len());
+        assert!(cut.contains("output truncated"), "{cut:?}");
+        let named = cut
+            .rsplit("are in ")
+            .next()
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("the cut text names the file");
+        assert_eq!(
+            std::fs::read_to_string(named).unwrap(),
+            whole,
+            "the spilled file holds the whole answer, byte for byte"
+        );
+    }
+
+    /// `#2685`: the same call run twice writes one file — the fingerprint keys it — and no cap of 0
+    /// writes anything at all.
+    #[test]
+    fn the_same_answer_twice_is_one_spill_file_and_no_cap_spills_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            root: dir.path().join("tool-output"),
+            session: "s1".into(),
+        };
+        let whole = "x".repeat(4096);
+        let once = truncate_spilling(whole.clone(), 256, Some(&spill));
+        let twice = truncate_spilling(whole.clone(), 512, Some(&spill));
+        assert_eq!(
+            spill.path(&whole),
+            spill.path(&whole),
+            "the name is the content's"
+        );
+        assert!(once.contains("output truncated") && twice.contains("output truncated"));
+        let files = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(dir.path().join("tool-output").join("s1"))
+                .map(|dir| dir.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(files().len(), 1, "one distinct answer, one file");
+        // Under the cap, nothing is written and the text is the tool's own.
+        let short = "small".to_string();
+        assert_eq!(truncate_spilling(short.clone(), 256, Some(&spill)), short);
+        assert_eq!(files().len(), 1, "and an uncapped answer adds nothing");
+        // A cap of 0 leaves no room for any notice, so it writes nothing either — the marker a
+        // `max = 0` has always produced, byte for byte.
+        let capped = truncate_spilling(whole.clone(), 0, Some(&spill));
+        assert_eq!(capped, truncate(whole, 0));
+        assert_eq!(files().len(), 1, "a cap of 0 spills nothing");
+    }
+
+    /// `#2685`: a spill that cannot be written leaves today's text byte for byte — the marker
+    /// alone, no path, no error in the turn. A tool answer must not fail because a spill failed.
+    #[test]
+    fn a_spill_that_fails_leaves_the_marker_and_no_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the session directory has to go: every create_dir_all fails.
+        let root = dir.path().join("tool-output");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("s1"), "not a directory").unwrap();
+        let spill = Spill {
+            root,
+            session: "s1".into(),
+        };
+        let whole = "y".repeat(4096);
+        let cut = truncate_spilling(whole.clone(), 256, Some(&spill));
+        assert_eq!(cut, truncate(whole, 256), "today's marker, nothing new");
+        assert!(!cut.contains("are in"), "{cut:?}");
+        // And with no spill directory at all — the same answer.
+        let whole = "z".repeat(4096);
+        assert_eq!(
+            truncate_spilling(whole.clone(), 256, None),
+            truncate(whole, 256)
         );
     }
 
