@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.39.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.40.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -7263,6 +7263,18 @@ arrive at the same string. The wire shape is built where the wire is built.
   and the retry plans against 70 % of it; no cap declared gives the whole picture share up). The
   refusal itself is no longer the server's JSON alone: `OpenAiProvider::explain` names the size sent,
   the cap when one was stated, and what the send path does about it.
+- **A second rail is the message count** (`#2688`). `context.max_messages` (0 = off, the shipped
+  value) is a ceiling on `history.len()` — cheap, and independent of the `chars/4` estimate, which
+  is what the token rail cannot say. `plan` reads it from a thread-local (`context::count_rail`,
+  published at the plan site in `runtime.rs`) because the two public planners take no config and
+  are called from thirty-odd sites in four crates; `plan_forced` sees it too, so a session cannot
+  sit over the ceiling and out of reach of `/compress`. Over the ceiling the tail gives up whole
+  units, oldest first, until `head_end + (len - tail_start) <= max_messages` — a cut on a unit
+  boundary, so a tool call is never separated from its result, and the newest unit is never dropped
+  at any setting. The early "nothing to drop" return comes **after** this pass, because a history
+  the token arithmetic leaves whole is exactly the case the ceiling exists for. `Windows.rail`
+  records which ceiling fired (`Rail::Tokens` / `Rail::Messages`), so `trim_note` and
+  `compiled_tail` say the true one and the readout names it.
 - **A deterministic prune stands between "it fits" and "compile the middle away"** (`#2683`). The
   `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
   results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
