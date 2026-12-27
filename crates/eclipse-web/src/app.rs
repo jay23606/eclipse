@@ -3096,6 +3096,18 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                                 "served_by": t.served_by,
                             })
                         }),
+                        // `#2701`: how that turn ended — `answered`, `budget`, `stopped`,
+                        // `interrupted` or `failed` — with the sentence that came with it when
+                        // the engine had one, and whether it is worth a marker on the row at all.
+                        // `null` for a session with no recorded verdict: a row written before this
+                        // existed, or one that never settled a turn.
+                        "verdict": s.verdict.as_ref().map(|v| json!({
+                            "kind": v.kind.as_str(),
+                            "news": v.kind.is_news(),
+                            "sentence": v.kind.sentence(),
+                            "note": v.note,
+                            "at_ms": v.at_ms,
+                        })),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -16198,6 +16210,80 @@ mod tests {
         assert!(
             row("fresh")["served"].is_null(),
             "a session that never ran has nothing to report"
+        );
+    }
+
+    /// `#2701`: `/api/sessions` says how each session's newest turn ended, in the server's own
+    /// word — so the sidebar row can mark a session that died mid-tool without opening it, and
+    /// without a second request or a second derivation of the verdict.
+    #[tokio::test]
+    async fn the_session_list_carries_how_the_newest_turn_ended() {
+        use eclipse_core::verdict::{Ended, TurnVerdict};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("asked", &Message::user("hi")).unwrap();
+        store.append("answered", &Message::user("hi")).unwrap();
+        store.append("fresh", &Message::user("hi")).unwrap();
+
+        // The dropped-stream shape: the turn ended while the model was still asking for a tool.
+        let mut asking = Message::assistant("");
+        asking.tool_calls.push(eclipse_core::message::ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: eclipse_core::message::FunctionCall {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        });
+        store
+            .set_last_verdict(
+                "asked",
+                &TurnVerdict::of(Ended::Cancelled, 1_000, Some(&asking), None),
+            )
+            .unwrap();
+        store
+            .set_last_verdict(
+                "answered",
+                &TurnVerdict::of(Ended::Answered, 2_000, None, None),
+            )
+            .unwrap();
+
+        let app = router(Arc::new(authed(None, store.clone(), "m", None)));
+        let r = app
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|r| r["id"] == id)
+                .unwrap_or_else(|| panic!("no row {id}"))
+        };
+
+        assert_eq!(
+            row("asked")["verdict"]["kind"],
+            "interrupted",
+            "a turn that died holding a tool call is the news this exists for"
+        );
+        assert_eq!(row("asked")["verdict"]["news"], true);
+        assert_eq!(
+            row("asked")["verdict"]["sentence"],
+            "the turn died mid-tool: its last call never ran"
+        );
+        assert_eq!(
+            row("answered")["verdict"]["kind"],
+            "answered",
+            "and an ordinary turn is the ordinary word"
+        );
+        assert_eq!(
+            row("answered")["verdict"]["news"],
+            false,
+            "an answered turn draws no marker, or the rail is noise"
+        );
+        assert!(
+            row("fresh")["verdict"].is_null(),
+            "a session that never settled a turn has no verdict to report"
         );
     }
 
