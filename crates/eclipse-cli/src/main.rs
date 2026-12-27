@@ -2537,8 +2537,12 @@ fn describe_windows(
             }
         );
     }
+    let rail = match w.rail {
+        eclipse_core::context::Rail::Messages => " — planned down to `context.max_messages`",
+        eclipse_core::context::Rail::Tokens | eclipse_core::context::Rail::None => "",
+    };
     format!(
-        "{messages} message(s); head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
+        "{messages} message(s){rail}; head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
          tail {} verbatim ({})",
         w.head_end,
         w.dropped.turns,
@@ -5617,6 +5621,15 @@ async fn real_main() -> Result<()> {
                 // `#1315`: the budget can end the tail before the turn count does, so the line
                 // names both — otherwise a short tail reads as a bug in the count.
                 let tail_budget = cfg.context.tail_budget_for(window);
+                // `#2688`: a count ceiling is a second rail on the same request, so a person
+                // reading this line has to see it before it bites — a hard ceiling that fires
+                // silently is the same class of surprise as a 413.
+                if cfg.context.max_messages > 0 {
+                    println!(
+                        "# messages: at most {} per request (`context.max_messages`)",
+                        cfg.context.max_messages
+                    );
+                }
                 println!(
                     "# budget: {} (protect_last_n {} turns, {} verbatim at the tail)",
                     match (budget, pinned) {

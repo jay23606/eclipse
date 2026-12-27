@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 37;
+pub const CONFIG_VERSION: u32 = 38;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2409,6 +2409,14 @@ pub struct ContextPolicyConfig {
     /// rail whose old tool results can be shortened is served pruned, with no handoff compiled and
     /// the request's prefix left as it was. `false` is exactly the behaviour before the key existed.
     pub prune: bool,
+    /// A ceiling on `history.len()` (`#2688`). `0` is off, which is the shipped value: a count that
+    /// is too low would compact sessions that were perfectly fine, and the four-token per-message
+    /// overhead the estimate charges is not a fact about every endpoint.
+    ///
+    /// It is a ceiling, not a trigger: the token rail decides *when* to compact, and this one says
+    /// whether the history is even allowed to grow. Over it, the plan drops whole turns until the
+    /// request is at the ceiling, with the tail rules untouched.
+    pub max_messages: usize,
 }
 
 impl Default for ContextPolicyConfig {
@@ -2422,6 +2430,7 @@ impl Default for ContextPolicyConfig {
             window_tokens: 0,
             handoff_chars: 12_000,
             prune: true,
+            max_messages: 0,
         }
     }
 }
