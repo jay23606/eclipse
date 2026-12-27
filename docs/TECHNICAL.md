@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.20`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.39.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -112,6 +112,7 @@ never learns exists.
 | `compact` | Compaction's compute half: a conversation compiled into a handoff with no model in the loop, so the same transcript twice produces the same bytes and a fact that is not in it cannot appear. `eclipse compact verify` compiles twice and re-reads every `[#N]` from its row. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `memory_bank` | `#802`: the external memory bank behind `[memory] backend = "hindsight"` — an archive on a server that is searched on demand through a tool the model chooses to call, never injected on its own. `MEMORY.md` stays the identity layer. |
+| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result to its head and tail, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill, and a stub that cannot name a file or a row leaves that message whole. |
 | `prompt_blocks` | `#244`: the standing instruction blocks that ride after the configured system prompt — how to behave with tools, which is a property of a model family rather than of the project, so it lives in a small library instead of in the user's own words. |
 | `contextbar` | The context bar: how much of the model's window the last prompt took, in one arithmetic shared by the composer's line, the full-screen read-out and the dashboard's stats row (they had three, and the dashboard's denominator was the compaction rail). |
 | `panel` | `#723`, `#1166`: the region above the composer as one stack of five sections — the plan, the background runs, the flare runs, the words typed while it works, the children it delegated — in the one order every surface draws them. |
@@ -244,9 +245,17 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   override `Deny`.
 - Tool output is truncated to `tools.max_output_bytes` on a character boundary with an
   `[output truncated]` marker, and the marker is counted **inside** that ceiling rather than
-  appended past it (`#2009`). A tool that builds a list of its own — `plan`, `cronjob_manage`'s
+  appended past it (`#2009`). The whole answer is written to
+  `<state_dir>/tool-output/<session>/<fingerprint>.txt` first and the cut text names that file
+  (`#2685`), so what the cap removed is one `read_file` away rather than a second command: the
+  directory is a read root, the name is an FNV-1a fingerprint of the answer so a repeat of the
+  same call is one file, and the directory caps itself at 256 files / 32 MiB oldest-first. A spill
+  that cannot be written leaves the marker alone and claims no path — a tool answer never fails
+  because a spill failed. A tool that builds a list of its own — `plan`, `cronjob_manage`'s
   `list`, `skill_view` — caps it on a line boundary at the same size before the registry ever sees
-  it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`).
+  it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`),
+  and those three are deliberately **not** spilled: the list is a readout the model can ask for
+  again with a narrower request, not the tail of a command whose run cost something.
   `skill_view` caps both halves of its answer this way: the body it renders and the linked file a
   `path` names (`#2127`). The plan's header, demoted ids and revision line are measured against that
   same cap as the steps, so the summary survives any list (`#2176`).
@@ -7230,7 +7239,19 @@ arrive at the same string. The wire shape is built where the wire is built.
   answered every turn, and every retry of it, with the same 413. `estimate_message_bytes` is the
   other axis, `REQUEST_BODY_BUDGET_BYTES` (24 000 000) is the rail it is measured against — on the
   assembled request, after the note, the hook's patch and the describe pass, in the turn loop — and
-  `evict_older_pictures` retires older `tool` pictures until it fits by sending them as
+  `reencode_older_pictures` is the **first** thing it tries (`#2687`): the same `tool` pictures,
+  smaller. Losing a picture's bytes is the most expensive thing this path can do — a model can
+  re-read a file, but it cannot re-see a screenshot — so each older carrier is walked down a fixed
+  table of edges (`REENCODE_EDGES`: 1536/1024/768 px, q80 for JPEG) with the body re-measured after
+  every step, the newest `PICTURE_FLOOR` sheltered while that is enough to fit and reached only
+  past every step on the older ones. A step that cannot shrink the picture is not a step; nothing
+  gained leaves it whole for the eviction below; and a host whose helper probe finds no ImageMagick,
+  Pillow or ffmpeg re-encodes nothing at all, which is exactly the behaviour before the issue.
+  `ImagePart.mime` is re-read off the bytes the helper wrote, never copied from the input, because
+  `Message::wire_content` builds the data URL's type from that field; and the result is cached by
+  the picture's content fingerprint under `<state_dir>/reencoded`, because the send path rebuilds
+  the request every turn and a picture re-encoded again on each would dissolve over a long session.
+  Only then does `evict_older_pictures` retire older `tool` pictures until it fits by sending them as
   `Message::text_with_pictures`: `[name (mime)]` and the stored description, so the model still
   knows what the picture showed. Send-path only, the rule trimming already follows. A picture a
   person attached is counted and never rewritten; the newest `PICTURE_FLOOR` (3) are sheltered
@@ -7242,6 +7263,24 @@ arrive at the same string. The wire shape is built where the wire is built.
   and the retry plans against 70 % of it; no cap declared gives the whole picture share up). The
   refusal itself is no longer the server's JSON alone: `OpenAiProvider::explain` names the size sent,
   the cap when one was stated, and what the send path does about it.
+- **A deterministic prune stands between "it fits" and "compile the middle away"** (`#2683`). The
+  `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
+  results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
+  back-reference naming its index); cut an oversized `tool_calls[].function.arguments`; stub an old
+  tool result past `tool_result_floor_tokens` to its head and tail; retire older picture payloads
+  keeping the newest `pictures_floor`. It is pure — the caller owns the spill — and returns a fresh
+  `Vec<Message>` plus a `Pruned` count. Every stub carries `the spill file` **and** `row [#N]`,
+  `Message::seq` being the row the store already gave it; a spill that fails leaves that message
+  whole and the run does not fail. Protected is the newest `protect_last_n` turns when the history
+  has more than one turn, and the newest **step** (the last assistant message and the results
+  answering it) in a one-turn marathon — the same units `plan_windows` cuts at, so the planner and
+  the prune cannot disagree. Two floors gate the commit: `pass_floor_tokens` per pass, and
+  `min_reclaim_tokens` for the lossy passes together, so a prune that reclaims less than it changes
+  the request — and therefore any warm server prefix cache — for noise; the lossless dedup pass
+  stands unconditionally. Wired at the `plan_windows` / `plan_forced` branch in `runtime.rs`, where
+  the plan is computed: when the rail is crossed (or a compaction forced) the pruned history is
+  planned again and every downstream reader — `compiled_note`, `assemble`, the overflow retrim —
+  reads that one, so the request and its `Windows` indices cannot drift.
 - **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
   `messages_fts` row are one decision (a crash between them left a hit whose content no longer
   matched the message it names), the FTS write sits behind `db.fts` like every other one in this

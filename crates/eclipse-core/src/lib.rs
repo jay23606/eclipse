@@ -55,6 +55,7 @@ pub mod present;
 pub mod problems;
 pub mod prompt_blocks;
 pub mod provider;
+pub mod prune;
 pub mod question;
 pub mod reasoning;
 pub mod redact;

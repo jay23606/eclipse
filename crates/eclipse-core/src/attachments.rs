@@ -737,6 +737,192 @@ fn run(helper: Helper, from: &Path, to: &Path, edge: u32, quality: u32) -> Resul
     Ok(())
 }
 
+/// The edges one re-encode step may shrink a picture to (`#2687`).
+///
+/// A **fixed** table, walked from the least aggressive step, and the result is cached by content:
+/// the send path rebuilds the request from the store on every turn, so a re-encode that was not
+/// cached would be applied again and again to its own output and a screenshot would dissolve over
+/// a long session.
+pub const REENCODE_EDGES: &[u32] = &[1536, 1024, 768];
+
+/// How many re-encode steps there are — the caller walks `0..REENCODE_STEPS`.
+pub const REENCODE_STEPS: usize = REENCODE_EDGES.len();
+
+/// The JPEG quality a re-encode step uses. Lossless formats ignore it — resolution is the only
+/// lever a PNG has, which is why the edges walk down as well.
+const REENCODE_QUALITY: u32 = 80;
+
+/// How many re-encoded pictures the cache may hold before the oldest is dropped (`#2687`).
+const REENCODE_KEEP_FILES: usize = 256;
+
+/// How many bytes the cache may hold before the oldest is dropped (`#2687`).
+const REENCODE_KEEP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Re-encodes an over-budget picture smaller, and remembers what it produced (`#2687`).
+///
+/// A request over [`crate::context::REQUEST_BODY_BUDGET_BYTES`] used to lose the pixels outright:
+/// the picture went out as its description and the model could no longer see. A picture a model
+/// cannot re-see is the most expensive thing in a context to lose — it can re-read a file, but the
+/// screenshot is gone — so the cheaper move is taken first: the same picture, smaller.
+///
+/// The helper is probed lazily, on the first picture that actually has to shrink, so a turn
+/// inside the budget pays nothing for this. With no helper the answer is `None` everywhere and the
+/// caller falls back to today's eviction unchanged.
+pub struct Reencoder {
+    helper: std::sync::OnceLock<Option<Helper>>,
+    cache: Option<PathBuf>,
+}
+
+impl Reencoder {
+    /// A reencoder whose results land under `cache`, or an uncached one for `None`.
+    pub fn new(cache: Option<PathBuf>) -> Self {
+        Self {
+            helper: std::sync::OnceLock::new(),
+            cache,
+        }
+    }
+
+    /// The same reencoder with a named helper — a test's only way to exercise the branch on a
+    /// machine that also has ImageMagick, the rule [`Store::with_helper`] follows.
+    pub fn with_helper(mut self, helper: Option<Helper>) -> Self {
+        self.helper = std::sync::OnceLock::from(helper);
+        self
+    }
+
+    /// The helper, probing once on first use and never again.
+    fn helper(&self) -> Option<Helper> {
+        self.helper.get_or_init(Helper::probe).clone()
+    }
+
+    /// Whether anything here can re-encode at all. `false` leaves today's behaviour: the caller
+    /// lets [`crate::context::evict_older_pictures`] retire the picture as its description.
+    pub fn available(&self) -> bool {
+        self.helper().is_some()
+    }
+
+    /// The picture at `step`, as `(mime, data_url)` — `None` when nothing smaller came out.
+    ///
+    /// The mime is read off the **bytes** the helper wrote ([`kind`]) rather than copied from the
+    /// input, so a step that changed the format cannot leave a stale mime in a data URL
+    /// [`Message::wire_content`](crate::message::Message::wire_content) builds from that field.
+    pub fn shrink(&self, url: &str, step: usize) -> Option<(String, String)> {
+        let edge = *REENCODE_EDGES.get(step)?;
+        let payload = url.split_once(',')?.1;
+        let input = crate::message::decode_base64(payload)?;
+        let (_, ext) = kind("", &input).ok()?;
+        let digest = crate::memory_bank::fingerprint(url);
+        let name = format!("{digest:016x}-{step}.{ext}");
+        if let Some(root) = &self.cache {
+            if let Some(out) = std::fs::read(root.join(&name))
+                .ok()
+                .filter(|b| !b.is_empty())
+            {
+                if out.len() < input.len() {
+                    let (mime, _) = kind("", &out).ok()?;
+                    return Some((mime.to_string(), crate::message::data_url(mime, &out)));
+                }
+            }
+        }
+        // The cache missed, so the helper has to run — and a host without one sends today's body.
+        let helper = self.helper()?;
+        let quality = match ext {
+            "jpg" => REENCODE_QUALITY,
+            _ => 0,
+        };
+        let out_bytes = reencode_bytes(helper, &input, ext, edge, quality)?;
+        if out_bytes.len() >= input.len() {
+            // Nothing gained: a step that does not make the picture smaller is not a step.
+            return None;
+        }
+        if let Some(root) = &self.cache {
+            let _ = std::fs::create_dir_all(root);
+            let path = root.join(&name);
+            if std::fs::write(&path, &out_bytes).is_ok() {
+                sweep_files(root, REENCODE_KEEP_FILES, REENCODE_KEEP_BYTES, &path);
+            }
+        }
+        let (mime, _) = kind("", &out_bytes).ok()?;
+        Some((mime.to_string(), crate::message::data_url(mime, &out_bytes)))
+    }
+}
+
+/// One re-encode: `bytes` shrunk to `edge` into a temp file, read back, temp removed.
+///
+/// `None` on any failure — no helper, a helper that refused, an empty output — because the caller
+/// has a working fallback and a picture that cannot be shrunk is today's picture.
+fn reencode_bytes(
+    helper: Helper,
+    bytes: &[u8],
+    ext: &str,
+    edge: u32,
+    quality: u32,
+) -> Option<Vec<u8>> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("eclipse-reencode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let from = dir.join(format!("{n}-in.{ext}"));
+    let to = dir.join(format!("{n}-out.{ext}"));
+    std::fs::write(&from, bytes).ok()?;
+    let outcome = run(helper, &from, &to, edge, quality)
+        .ok()
+        .and_then(|()| std::fs::read(&to).ok())
+        .filter(|out| !out.is_empty());
+    let _ = std::fs::remove_file(&from);
+    let _ = std::fs::remove_file(&to);
+    outcome
+}
+
+/// Delete the oldest files under `root` until at most `keep_files` files and `keep_bytes` bytes
+/// remain, never touching `keep` — the file the caller has just written.
+///
+/// `root` is walked one level deep as well as level-free, so both shapes this tree uses are
+/// covered: `<root>/<session>/<file>` (the tool-output spill, `#2685`) and `<root>/<file>` (the
+/// re-encode cache, `#2687`). A directory that only grows is its own problem; nothing here fails a
+/// caller, because a cache that cannot be trimmed is still a cache that was written.
+pub(crate) fn sweep_files(root: &Path, keep_files: usize, keep_bytes: u64, keep: &Path) {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&entry.path(), out);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let when = meta
+                .modified()
+                .or_else(|_| meta.accessed())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            out.push((entry.path(), meta.len(), when));
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    let mut count = files.len();
+    let mut bytes: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if count <= keep_files && bytes <= keep_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, when)| *when);
+    for (path, len, _) in files {
+        if count <= keep_files && bytes <= keep_bytes {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count -= 1;
+            bytes = bytes.saturating_sub(len);
+        }
+    }
+}
+
 /// How long a resize or a probe may take before it is killed.
 ///
 /// These are synchronous calls on the async turn path, so a stalled `magick` on a huge or malicious
@@ -1134,7 +1320,7 @@ fn touch(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A valid PNG of the requested size, built here rather than shipped as a fixture.
@@ -1713,6 +1899,79 @@ mod tests {
             "recording.mp3"
         );
         assert_eq!(sanitise("notes/take-one", "wav"), "take-one.wav");
+    }
+
+    /// `#2687`: a re-encode reports the mime the **bytes** carry, not the one the input had, and a
+    /// second call for the same picture is served from the cache — the send path rebuilds the
+    /// request every turn, and a picture re-encoded again on every turn would dissolve.
+    #[cfg(unix)]
+    #[test]
+    fn a_re_encoded_picture_reports_its_own_mime_and_is_not_encoded_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in helper that writes JPEG bytes whatever it was handed, and counts its runs.
+        let jpeg = {
+            let mut bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+            bytes.extend(std::iter::repeat_n(0u8, 40));
+            bytes
+        };
+        let counter = dir.path().join("runs");
+        let source = dir.path().join("copy-source.jpg");
+        std::fs::write(&source, &jpeg).unwrap();
+        let script = dir.path().join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\necho x >> '{}'\ninstall -m 0644 '{}' \"$last\"\n",
+                counter.display(),
+                source.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+
+        let cache = dir.path().join("reencoded");
+        let re = Reencoder::new(Some(cache.clone())).with_helper(Some(Helper::Magick(script)));
+        let input = png(60, 60, [10, 200, 40]);
+        let url = crate::message::data_url("image/png", &input);
+
+        let (mime, out) = re.shrink(&url, 0).expect("the first step re-encodes");
+        assert_eq!(
+            mime, "image/jpeg",
+            "the mime is the bytes', not the input's"
+        );
+        assert!(out.starts_with("data:image/jpeg;base64,"), "{out:.40}");
+        assert_eq!(runs(), 1);
+        // Same picture, same step: the cache answers and the helper is not run again.
+        let (mime2, out2) = re
+            .shrink(&url, 0)
+            .expect("the cache answers the second call");
+        assert_eq!(
+            (mime2.as_str(), out2.as_str()),
+            (mime.as_str(), out.as_str())
+        );
+        assert_eq!(runs(), 1, "a second request does not encode it again");
+        assert!(cache.is_dir(), "the cache holds the result: {cache:?}");
+    }
+
+    /// `#2687`: with no helper there is nothing to re-encode with, and the answer is `None` — the
+    /// branch a host without ImageMagick, Pillow or ffmpeg runs, where eviction stays the backstop.
+    #[test]
+    fn a_re_encoder_with_no_helper_answers_nothing_for_every_step() {
+        let re = Reencoder::new(None).with_helper(None);
+        assert!(!re.available(), "no helper, nothing to re-encode with");
+        let url = crate::message::data_url("image/png", &png(20, 20, [1, 2, 3]));
+        for step in 0..REENCODE_STEPS {
+            assert!(re.shrink(&url, step).is_none(), "step {step}");
+        }
+        assert!(re.shrink(&url, REENCODE_STEPS).is_none(), "past the table");
     }
 
     /// A `magick` stand-in: copies a prepared picture to the output name, `0644` on purpose

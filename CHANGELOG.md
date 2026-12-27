@@ -6,6 +6,47 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.39.0] — 2026-12-27
+
+Three of the six context-hygiene issues: the config shape goes to **37** for the batch, and only
+`context.prune` is new in it — the other three keys the batch proposed are held back with their
+issues, because a key the build reads and ignores is worse than a key that is not there. Each of
+the three was proven red by reverting its fix in place.
+
+### A tool answer past the cap is spilled, and the cut text names the file (`#2685`)
+
+A tool answer over `[tools] max_output_bytes` was cut and the rest discarded, so the model re-ran
+the command with a narrower filter — a second execution and, under `shell = "ask"`, a second
+approval card. The whole pre-cut text is now written to
+`<state_dir>/tool-output/<session>/<fingerprint>.txt` before the cut, the cut text names that file,
+and the directory is a read root so `read_file` opens it. The name is the answer's own fingerprint
+(a repeat of the same call is one file), the directory caps itself at 256 files / 32 MiB, and a
+spill that cannot be written leaves the plain marker and claims no path — a tool answer never fails
+because a spill failed. `plan`, `cronjob_manage list` and `skill_view` are deliberately not spilled.
+
+### Pictures are re-encoded smaller before their pixels are given up (`#2687`)
+
+`evict_older_pictures` retired an over-budget picture to its description, and the pixels went with
+them — the most expensive thing in a context to lose, because a model can re-read a file but cannot
+re-see a screenshot. `reencode_older_pictures` now runs first at both byte-budget sites: the same
+pictures walked down a fixed table of edges (1536/1024/768 px, JPEG q80), the newest three
+sheltered while that is enough to fit. `ImagePart.mime` is re-read off the bytes the helper wrote,
+the result is cached by content fingerprint so a second request does not encode it again, a
+person's attachment is never re-encoded, and a host with no helper re-encodes nothing — eviction
+stays the backstop underneath.
+
+### A deterministic prune before the planner compiles the middle away (`#2683`)
+
+Between "the history fits" and "compile the whole middle away" there was nothing, so the first turn
+past the rail paid a full handoff and a rewritten request prefix, with any warm server cache going
+with it. A new `prune` module reclaims first with no model call, in four passes: byte-identical
+tool results back-referenced to the newest copy, an oversized
+`tool_calls[].function.arguments` cut, an old tool result stubbed to its head and tail, older
+picture payloads retired. Every stub names the spill file **and** the `[#N]` row, a spill that
+fails leaves that result whole, the newest `protect_last_n` turns (or the newest step, in a
+one-turn marathon) are never touched, two floors stop a prune that reclaims less than it changes
+the request for noise, and `context.prune = false` is the behaviour before the key existed.
+
 ## [0.38.20] — 2026-12-26
 
 A whole-tree audit batch: the `audit-0.38.19` sweep's 64 findings, fixed and closed, plus the two
