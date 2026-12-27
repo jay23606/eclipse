@@ -98,6 +98,7 @@ pub mod tools_skills;
 pub mod tools_web_search;
 pub mod update;
 pub mod usage;
+pub mod verdict;
 pub mod verify;
 pub mod verify_gate;
 pub mod vision;

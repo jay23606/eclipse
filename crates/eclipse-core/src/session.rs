@@ -161,6 +161,10 @@ pub struct SessionInfo {
     /// The last turn's numbers, so a row can show what a session cost without a run in flight
     /// (#344). `None` for a session that has never finished a turn.
     pub cost: Option<TurnCost>,
+    /// How that turn ended (`#2701`): the one thing the rows above cannot say. `None` for a
+    /// session that has never settled a turn, or one written before this was recorded — which
+    /// every surface draws as no marker, never as a problem.
+    pub verdict: Option<crate::verdict::TurnVerdict>,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -1017,6 +1021,7 @@ fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
     let pinned: i64 = r.get(6)?;
     let archived: i64 = r.get(7)?;
     let cost: Option<String> = r.get(8)?;
+    let verdict: Option<String> = r.get(9)?;
     Ok(SessionInfo {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -1029,6 +1034,8 @@ fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         // A blob that will not parse reads as absent: the row then shows `--` rather than a
         // number nobody can vouch for.
         cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
+        // Same rule as the cost above, for the same reason: a verdict nobody can read is not one.
+        verdict: verdict.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1778,6 +1785,29 @@ impl SessionStore {
                 params![id],
                 |r| r.get(0),
             )?)
+        })
+    }
+
+    /// The newest row of a transcript, or `None` for an empty one.
+    ///
+    /// One `ORDER BY seq DESC LIMIT 1` rather than [`load`](Self::load) and a pop: this is read
+    /// once per settled turn, to tell a Stop pressed between steps from a turn that died holding a
+    /// tool call, and a run's whole history is the wrong thing to deserialise for that question.
+    pub fn tail_message(&self, id: &str) -> Result<Option<Message>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let row = db.conn.query_row(
+                "SELECT body FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            );
+            match row {
+                Ok(body) => Ok(Some(
+                    serde_json::from_str(&body).map_err(|e| Error::Session(e.to_string()))?,
+                )),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(Error::Session(e.to_string())),
+            }
         })
     }
 
@@ -2847,8 +2877,47 @@ impl SessionStore {
         })
     }
 
-    /// Record which route and model actually served one turn (`#2425`), append-only.
+    /// How this session's newest turn ended (`#2701`), or `None` when no verdict was recorded.
     ///
+    /// `None` is not a failure: a session that has never settled a turn, and every row written
+    /// before this column existed, read as absent — which every surface draws as no marker rather
+    /// than as a problem.
+    pub fn last_verdict(&self, id: &str) -> Result<Option<crate::verdict::TurnVerdict>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let raw: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT last_verdict FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            Ok(raw.and_then(|b| serde_json::from_str(&b).ok()))
+        })
+    }
+
+    /// Store the verdict for the turn that just settled (`#2701`).
+    ///
+    /// Best effort at the call site, never fatal: a store that cannot take this must not fail a
+    /// turn that already happened — the same rule `set_last_cost` and `record_turn_route` follow.
+    pub fn set_last_verdict(&self, id: &str, verdict: &crate::verdict::TurnVerdict) -> Result<()> {
+        validate_id(id)?;
+        let body = serde_json::to_string(verdict)
+            .map_err(|e| Error::Session(format!("a turn's verdict did not encode: {e}")))?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE sessions SET last_verdict = ?2 WHERE id = ?1",
+                params![id, body],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record which route and model actually served one turn (`#2425`), append-only.    ///
     /// `set_last_cost` keeps the last turn's numbers in one column and overwrites them, so
     /// "which model served turn N" was an inference from `window_tokens` and a tok/s identity.
     /// This is the answer as a row. `served_by` is `primary` when the route in force answered,
@@ -3852,7 +3921,8 @@ impl SessionStore {
             // it (`#531`). `rowid` is the order the rows were stored in, so a tie is broken by
             // which conversation is actually the later one.
             let mut stmt = db.conn.prepare(
-                "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
+                "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost,
+                        last_verdict
                    FROM sessions
                   WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
                   ORDER BY pinned DESC, updated_ms DESC, rowid DESC",
@@ -3900,7 +3970,7 @@ impl SessionStore {
                 .query_row(
                     &format!(
                         "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived,
-                                last_cost
+                                last_cost, last_verdict
                            FROM sessions
                           WHERE {structural} OR COALESCE(title, '') LIKE ?3 ESCAPE '\\'
                           ORDER BY CASE WHEN {structural} THEN 0 ELSE 1 END,
@@ -4472,6 +4542,14 @@ impl Db {
                 tx.execute_batch("ALTER TABLE turn_routes ADD COLUMN effort TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#2701`: how the session's newest turn ended, as one JSON snapshot — the same shape
+            // and the same reason as `last_cost`: the verdict's fields will move, and a column per
+            // counter is a migration per counter. Nullable on purpose, and absent reads as "no
+            // verdict recorded", which is not the same thing as "the turn went wrong".
+            if !has_column(&tx, "sessions", "last_verdict").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN last_verdict TEXT")
+                    .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -4646,7 +4724,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   archived    INTEGER NOT NULL DEFAULT 0,
   title_source TEXT,
   title_note  TEXT,
-  last_cost   TEXT
+  last_cost   TEXT,
+  last_verdict TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -5740,6 +5819,66 @@ mod tests {
             ctx.contains("262K"),
             "the denominator the listing carries is the one that turn ran against: {ctx:?}"
         );
+    }
+
+    /// `#2701`: a settled turn's verdict round-trips through the store, and the *listing* reads
+    /// it back — the sidebar row is where a person sees that a session went wrong without opening
+    /// it, which is the whole point of the field.
+    #[test]
+    fn a_settled_turn_writes_its_verdict_and_the_listing_reads_it_back() {
+        use crate::verdict::{Ended, Kind, TurnVerdict};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        assert!(
+            store.last_verdict(&id).unwrap().is_none(),
+            "a session with no settled turn has no verdict to report"
+        );
+
+        let verdict = TurnVerdict::of(Ended::Answered, 1_700_000_000_000, None, None);
+        store.set_last_verdict(&id, &verdict).unwrap();
+        assert_eq!(store.last_verdict(&id).unwrap(), Some(verdict.clone()));
+
+        let listed = &store.list().unwrap()[0];
+        assert_eq!(
+            listed.verdict.as_ref(),
+            Some(&verdict),
+            "the row a person clicks already knows how that turn ended"
+        );
+
+        // And an interrupted turn — the dropped-stream shape — survives the same round trip as
+        // the word it was stored under, not as a re-derived guess.
+        let mut asking = Message::assistant("");
+        asking.tool_calls.push(call("c9", "shell", "{}"));
+        let interrupted = TurnVerdict::of(Ended::Cancelled, 1_700_000_009_000, Some(&asking), None);
+        store.set_last_verdict(&id, &interrupted).unwrap();
+        let read = store.last_verdict(&id).unwrap().unwrap();
+        assert_eq!(read.kind, Kind::Interrupted);
+        assert_eq!(read.kind.as_str(), "interrupted");
+    }
+
+    /// A verdict nobody can parse reads as absent, never as a failure — the same rule `last_cost`
+    /// follows, for the same reason: a corrupt blob must not paint a session as broken.
+    #[test]
+    fn a_corrupt_verdict_reads_as_no_record_rather_than_as_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store
+            .with_db(|db| {
+                db.conn
+                    .execute(
+                        "UPDATE sessions SET last_verdict = '{not json' WHERE id = ?1",
+                        params![id],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| Error::Session(e.to_string()))
+            })
+            .unwrap();
+        assert!(store.last_verdict(&id).unwrap().is_none());
+        assert!(store.list().unwrap()[0].verdict.is_none());
     }
 
     /// A cost write is bookkeeping, not activity: a session that is not being talked to must not
@@ -7927,6 +8066,7 @@ mod tests {
             pinned: false,
             archived: false,
             cost: None,
+            verdict: None,
         };
         assert_eq!(info.bot(), Some("nox"));
         assert!(info.is_bot());

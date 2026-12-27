@@ -6119,8 +6119,17 @@ async fn real_main() -> Result<()> {
                         } else {
                             String::new()
                         };
+                        // `#2701`: how the newest turn ended, when it is news — the same word the
+                        // dashboard's sidebar and the app's rail draw. An answered turn prints
+                        // nothing, so a listing of healthy sessions reads exactly as before.
+                        let verdict = match s.verdict.as_ref() {
+                            Some(v) if v.kind.is_news() => {
+                                format!("{} ", style.amber(&format!("[{}]", v.kind.as_str())))
+                            }
+                            _ => String::new(),
+                        };
                         println!(
-                            "{pin}{}  {}  {:>3} msgs  {archive}{origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,

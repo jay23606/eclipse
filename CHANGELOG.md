@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.2] — 2026-12-27
+
+A repair release: a session recorded what each turn *did* — route, model, tokens, effort — and
+nothing about whether it came out whole, so one surface had to re-derive a verdict from row shapes
+and did it, outside the product, from a proxy's access log. The verdict is now written where the
+run settles and read by every front. Nothing in it is a config key, so the config shape does not move and this build ships **39**.
+
+### How a turn ended is recorded with the session, not re-derived per front (`#2701`)
+
+`eclipse_core::verdict` is the rule, free of the store so it can be tested without one:
+`TurnVerdict::of(ended, at_ms, tail, note)` turns the run's own ending plus the transcript's newest
+row into one word — `answered`, `budget`, `stopped`, `interrupted` or `failed` — and the word is
+enough to say what happened. A `Stop` pressed between two steps and a turn that died holding an
+unanswered tool call are both `Ending::Cancelled`; only the tail tells them apart, and it is the
+same shape the next turn answers with `interrupted before the tool finished`.
+
+`sessions` gains a `last_verdict` column — a nullable JSON snapshot, the shape and the reason
+`last_cost` already has, with its own migration step so an older `sessions.db` opens and reads
+absent rather than broken. The run writes it once, at the one place the loop already classifies its
+ending; `/api/sessions` rows carry `verdict`; the dashboard's sidebar appends the word to the model
+line, `eclipse sessions list` prints it as `[interrupted]`, and the Android app draws the same word
+in the same place with the sentence behind it on the long-press. An answered turn draws nothing.
+
 ## [0.41.1] — 2026-12-27
 
 A repair release with one feature-sized fix: the session list named a model only when a session had

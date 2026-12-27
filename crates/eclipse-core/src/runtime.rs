@@ -6002,6 +6002,44 @@ Rules, and an answer that breaks them is thrown away whole:
             Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
             Err(_) => crate::hooks::Ending::Failed(failure.as_deref().unwrap_or("unknown")),
         };
+        // `#2701`: how this turn ended, written down once, here, where the loop already decides
+        // it. A session store recorded what a turn *did* — route, model, tokens, effort — and
+        // nothing about whether it came out whole, so a front had to re-derive a verdict from row
+        // shapes, and one did it outside the product from a proxy's access log. `self.store` is
+        // the only writer; every surface reads it.
+        //
+        // The ending alone is not the answer: a Stop pressed between two steps and a turn that
+        // died holding an unanswered tool call are the same `Ending::Cancelled`, and only the
+        // transcript's newest row tells them apart. That is what `TurnVerdict::of` asks.
+        //
+        // Best effort: a store that cannot take this must not fail a turn that already happened.
+        {
+            let ended = match &ending {
+                crate::hooks::Ending::Answered => crate::verdict::Ended::Answered,
+                crate::hooks::Ending::BudgetReached => crate::verdict::Ended::BudgetReached,
+                crate::hooks::Ending::Stopped(_) => crate::verdict::Ended::Stopped,
+                crate::hooks::Ending::Cancelled => crate::verdict::Ended::Cancelled,
+                crate::hooks::Ending::Failed(_) => crate::verdict::Ended::Failed,
+            };
+            // The reason a stop or a failure carried, when the engine had one. An answer, a
+            // cancel and an interruption carry none — their word is the whole sentence.
+            let note = match &ending {
+                crate::hooks::Ending::Stopped(why) | crate::hooks::Ending::Failed(why) => {
+                    Some((*why).to_string())
+                }
+                _ => None,
+            };
+            let tail = self.store.tail_message(&session_id).ok().flatten();
+            let verdict = crate::verdict::TurnVerdict::of(
+                ended,
+                crate::session::now_ms(),
+                tail.as_ref(),
+                note,
+            );
+            if let Err(e) = self.store.set_last_verdict(&session_id, &verdict) {
+                tracing::debug!(session = %session_id, error = %e, "a turn's verdict was not recorded");
+            }
+        }
         // `#2313`: a hook is outside code and a stop has to reach the run through it, the rule
         // `#2247` set at `on_run_start` and `on_completion_call` — and this is the third site. It
         // was awaited inline with the in-process session mutex and the cross-process lock file
@@ -10470,6 +10508,95 @@ mod tests {
             "the stop waited out the settling hook: {:?}",
             started.elapsed()
         );
+    }
+
+    /// `#2701`: a run that answers writes `answered` and nothing else — the store keeps how the
+    /// turn ended, so a front never has to re-derive it from row shapes.
+    #[tokio::test]
+    async fn a_settled_run_records_how_its_turn_ended() {
+        use crate::verdict::{Kind, TurnVerdict};
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("the answer")]);
+        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default());
+        a.run(Some("v1"), "hello", &DenyAll, &|_| {}).await.unwrap();
+
+        let got: Option<TurnVerdict> = a.store.last_verdict("v1").unwrap();
+        let v = got.expect("a settled turn leaves a verdict behind");
+        assert_eq!(v.kind, Kind::Answered);
+        assert!(!v.kind.is_news(), "an answered turn is not news");
+        assert!(v.note.is_none(), "and it carries no sentence");
+        assert!(v.at_ms > 0, "it says when, not only what");
+    }
+
+    /// `#2701`: the case this exists for. A run cancelled while the model is still holding a tool
+    /// call is recorded as `interrupted`, not as a plain `stopped` — that is the shape the next
+    /// turn answers with `interrupted before the tool finished`, and the one the old out-of-tree
+    /// probe had to guess at from row shapes.
+    #[tokio::test]
+    async fn a_turn_cancelled_holding_a_tool_call_is_recorded_as_interrupted() {
+        use crate::verdict::{Kind, TurnVerdict};
+
+        // An approver that never answers: the run parks on the gate *after* the model's asking
+        // turn has been stored, which is exactly the state a dropped stream leaves behind.
+        struct Parks;
+        #[async_trait]
+        impl Approver for Parks {
+            async fn decide(
+                &self,
+                _call: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                std::future::pending::<()>().await;
+                crate::approvals::Decision::Deny("unreachable".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant_tool_calls(
+            None,
+            vec![crate::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: crate::message::FunctionCall {
+                    name: "write_file".into(),
+                    arguments: r#"{"path":"probe.txt","content":"x"}"#.into(),
+                },
+            }],
+        )]);
+        let a = agent_cfg(
+            p,
+            dir.path(),
+            4,
+            ToolsConfig {
+                // the gate is what parks the run, so the call must be one that asks
+                write_file: Policy::Ask,
+                ..ToolsConfig::default()
+            },
+        );
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let outcome = a
+            .run_cancellable(Some("v2"), "run a command", &Parks, &|_| {}, &cancel)
+            .await;
+        assert!(
+            matches!(outcome, Err(Error::Cancelled)),
+            "the stop is the answer: {:?}",
+            outcome.err()
+        );
+
+        let got: Option<TurnVerdict> = a.store.last_verdict("v2").unwrap();
+        let v = got.expect("a cancelled turn still leaves a verdict behind");
+        assert_eq!(
+            v.kind,
+            Kind::Interrupted,
+            "a cancel holding an unanswered tool call is an interruption, not a plain stop"
+        );
+        assert_eq!(v.kind.as_str(), "interrupted");
+        assert!(v.kind.is_news());
     }
 
     // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------
