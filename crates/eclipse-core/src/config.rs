@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 38;
+pub const CONFIG_VERSION: u32 = 39;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2417,6 +2417,24 @@ pub struct ContextPolicyConfig {
     /// whether the history is even allowed to grow. Over it, the plan drops whole turns until the
     /// request is at the ceiling, with the tail rules untouched.
     pub max_messages: usize,
+    /// How long the server's prefix cache is assumed to survive, in seconds (`#2684`).
+    ///
+    /// A compaction rewrites the request's prefix, so a warm cache is thrown away and the whole
+    /// prefix is re-paid; this is the reading that says the cache is not warm any more. `0`
+    /// disables the gate, which is exactly the behaviour before the key existed.
+    ///
+    /// 300 is the lifetime the shipped tools assume: llama.cpp keeps a slot's KV for as long as
+    /// the process lives and nothing evicts it on a clock, so the number is a guess about *idle*
+    /// time rather than a fact about the server — which is why it is a key.
+    pub cache_window_secs: u64,
+    /// What one picture is charged, in estimated tokens (`#2686`). `0` is the shipped value and
+    /// means "use the price learned for this `endpoint|model`, else 900".
+    ///
+    /// The flat 900 is a coarse rail that errs high on average, and it is wrong in both directions
+    /// on a local lane: a llama.cpp server with an mmproj projector tiles an image by the model's
+    /// own vision config and can charge several times that, while a rescaling cloud model charges
+    /// less. An explicit value here is for the person whose lane lies about itself.
+    pub picture_tokens: usize,
 }
 
 impl Default for ContextPolicyConfig {
@@ -2431,6 +2449,8 @@ impl Default for ContextPolicyConfig {
             handoff_chars: 12_000,
             prune: true,
             max_messages: 0,
+            cache_window_secs: 300,
+            picture_tokens: 0,
         }
     }
 }

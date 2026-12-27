@@ -17,6 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The last two of the six context-hygiene
+  issues: a warm server prefix cache defers a compaction and says so (`#2684`), and a picture's
+  price is learned per `endpoint|model` from the server's own prompt counts (`#2686`). Config shape
+  **39** (`context.cache_window_secs`, `context.picture_tokens`).
 - **0.40.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). Three of the six context-hygiene issues:
   a tool answer past `tools.max_output_bytes` spilled to a file the cut text names (`#2685`), an
@@ -24,7 +29,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
   deterministic prune before the planner (`#2683`). Config shape **37** (`context.prune`).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v38** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v39** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -68,6 +73,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.0** | The last two of the six context-hygiene issues. A warm server prefix cache defers a compaction and the deferral is printed, naming the cache share and the reading's age — not a veto: a large reclaim or a request far past its rail still compacts, a provider that reports no cache activity is unchanged, and `/compress` is never gated (`#2684`); and a picture's price is learned per `endpoint|model` from the server's own prompt counts, smoothed and clamped, persisted so a fresh session starts calibrated, cold start still 900 (`#2686`) — config shape goes to **39** (`context.cache_window_secs`, `context.picture_tokens`) |
 | **0.40.0** | The second rail (`#2688`): `context.max_messages` caps the message count of a request beside the token rails — over it the plan drops whole turns, the tail rules intact, and the trim note says which rail fired — config shape goes to **38** (`context.max_messages`) |
 | **0.39.0** | Three of the six context-hygiene issues. A tool answer past `tools.max_output_bytes` is written whole to `<state_dir>/tool-output/<session>/<fingerprint>.txt` and the cut text names the file (`#2685`); an over-budget picture is re-encoded smaller — 1536/1024/768 px, cached by content fingerprint, mime read off the new bytes — before eviction retires it to its description (`#2687`); and a deterministic prune shortens old tool results before the planner compiles the middle away, every stub naming its spill file and its `[#N]` row (`#2683`) — config shape goes to **37** (`context.prune`) |
 | **0.38.20** | The whole-tree `audit-0.38.19` batch: 64 findings fixed and closed plus the two filed while the batch ran. A shell command before `sudo` no longer receives the password (`#2621`); route health is read-modify-written under one lock so two concurrent runs cannot skip a ladder rung (`#2637`); an off-chain pinned route records its failures (`#2614`) and a fallback hop's readings describe the route that answered (`#2615`); the TUI readout and the dashboard's model picker follow the session's pin (`#2655`, `#2656`, `#2669`); the dashboard gains a copy verb on its file cards, tool rows and pane preview behind one clipboard helper (`#2678`); the gateway settles without waiting out `PROGRESS_SETTLE` (`#2641`), honours `/stop` over a queued steer (`#2642`) and refuses an upgrade interval past the clock (`#2646`); the docs stop recommending `git` and `find` as allowlist entries (`#2665`, `#2676`) — config shape does not move (**36**) |
@@ -120,10 +126,12 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.40.0 is released**: the second rail — `context.max_messages` is a ceiling on how many messages
-one request may carry, beside the token rails (`#2688`). Config shape **38**. The remaining two of
-the context-hygiene batch are still open: the warm-cache gate on compaction (`#2684`) and a learned
-price per picture (`#2686`).
+**0.41.0 is released**: the last two of the context-hygiene batch — a warm prefix cache defers a
+compaction and says so (`#2684`), and a picture's price is learned per `endpoint|model` (`#2686`).
+Config shape **39**. That closes the six-issue batch; nothing from it is left open.
+
+**0.40.0** was released: the second rail — `context.max_messages` is a ceiling on how many messages
+one request may carry, beside the token rails (`#2688`). Config shape **38**.
 
 **0.39.0** was released: three of the six context-hygiene issues — a tool answer past
 `tools.max_output_bytes` is spilled to a file the cut text names (`#2685`); an over-budget picture
