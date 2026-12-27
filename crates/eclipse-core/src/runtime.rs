@@ -663,6 +663,10 @@ pub struct Agent {
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
+    /// The deterministic prune stage that runs before the planner (`#2683`): whether it is on, the
+    /// floors a pass must clear, and how many turns at the end are out of reach. `enabled = false`
+    /// is exactly the behaviour before the key existed.
+    prune: crate::prune::PruneConfig,
     /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
     /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
     protect_last_tokens: Option<usize>,
@@ -1395,6 +1399,7 @@ impl Agent {
             diagnostics_budget: crate::diagnostics::RUN_END_BUDGET,
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            prune: crate::prune::PruneConfig::default(),
             protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
@@ -1809,6 +1814,10 @@ impl Agent {
             judge_timeout_secs: self.judge_timeout.as_secs(),
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
+            // Not this call's business: `context_budget` asks a policy for its rail, and the prune
+            // is a separate stage. Naming it keeps the initialiser exhaustive, so a new key is a
+            // compile error here rather than a silent default.
+            prune: self.prune.enabled,
         };
         policy.budget_reserving(self.context_window(), self.reply_reservation())
     }
@@ -2143,6 +2152,13 @@ impl Agent {
         self.protect_last_n = protect_last_n;
         self.window_tokens = window_tokens;
         self.handoff_chars = handoff_chars;
+        self
+    }
+
+    /// The prune stage's policy (`#2683`). Set from `[context]` by whoever built the agent, so the
+    /// shipped key and the planner's behaviour cannot disagree.
+    pub fn with_prune(mut self, prune: crate::prune::PruneConfig) -> Self {
+        self.prune = prune;
         self
     }
 
@@ -3885,6 +3901,13 @@ impl Agent {
         // `#1315`: the tail's size, as well as its turn count. Passed here rather than read in the
         // loop, so the value the plan used and the value a read-out names are the same one.
         .with_tail_budget(cfg.context.protect_last_tokens)
+        // `#2683`: the prune's own floors, plus the tail count the planner and the prune share —
+        // one number, so a turn the planner keeps verbatim is never one the prune rewrote.
+        .with_prune(crate::prune::PruneConfig {
+            enabled: cfg.context.prune,
+            protect_last_n: cfg.context.protect_last_n,
+            ..crate::prune::PruneConfig::default()
+        })
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -6240,11 +6263,11 @@ impl Agent {
                 Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
                 None => system.clone(),
             };
-            let mut windows = if recovery.is_some()
+            let forced_now = recovery.is_some()
                 || self
                     .compact_forced
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            let mut windows = if forced_now {
                 // `#2582`: a refused request is re-planned as a forced one for this turn only —
                 // `compact_forced` is `/compress`, process-wide and permanent, and a refusal is
                 // neither.
@@ -6264,6 +6287,60 @@ impl Agent {
                     self.tail_budget(),
                 )
             };
+            // `#2683`: the rung between "the history fits" and "compile the whole middle away".
+            // When the planner wants to drop something — or a compaction was forced — the
+            // deterministic prune runs first and hands the planner a smaller history: no model
+            // call, no handoff, and the request's prefix stays as it was. Only when the rail is
+            // actually crossed, because a prune of a history that fits takes pictures and head/tail
+            // windows away for nothing.
+            let mut pruned_history: Option<Vec<Message>> = None;
+            if self.prune.enabled && (forced_now || windows.drops_anything()) && !history.is_empty()
+            {
+                let spill = self.tool_spill(session_id);
+                let wrote = |text: &str, _seq: Option<u64>| -> Option<String> {
+                    spill
+                        .as_ref()
+                        .and_then(|s| s.write(text))
+                        .map(|path| path.display().to_string())
+                };
+                let (smaller, done) = crate::prune::prune(&history, &self.prune, &wrote);
+                if !done.is_empty() {
+                    let replanned = if forced_now {
+                        crate::context::plan_forced(
+                            &system,
+                            &smaller,
+                            self.protect_last_n,
+                            self.tail_budget(),
+                        )
+                    } else {
+                        crate::context::plan_windows(
+                            &system,
+                            &smaller,
+                            self.context_budget(),
+                            spec_tokens,
+                            self.protect_last_n,
+                            self.tail_budget(),
+                        )
+                    };
+                    tracing::info!(
+                        session = %session_id,
+                        turn = turn + 1,
+                        reclaimed = done.reclaimed,
+                        duplicates = done.duplicates,
+                        arguments_cut = done.arguments_cut,
+                        results_stubbed = done.results_stubbed,
+                        pictures_retired = done.pictures_retired,
+                        still_dropping = replanned.drops_anything(),
+                        "the context prune shortened the history before the planner saw it"
+                    );
+                    pruned_history = Some(smaller);
+                    windows = replanned;
+                }
+            }
+            // Everything that reads the history the plan was made against reads this one, so a
+            // pruned request and its `Windows` indices cannot disagree. A separate name rather than
+            // a shadow: `history` is still the transcript, and the round below pushes to it.
+            let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
             let mut trimmed = windows.dropped;
             let mut note = None;
             let mut memory_status = MemoryStatus::NotUsed;
@@ -6272,7 +6349,7 @@ impl Agent {
                 let (n, j, m) = self
                     .compiled_note(
                         Some(session_id),
-                        &history,
+                        planned,
                         windows.dropped(),
                         trimmed,
                         cancel,
@@ -6282,8 +6359,7 @@ impl Agent {
                 memory_status = m;
                 note = Some(n);
             }
-            let mut messages =
-                crate::context::assemble(&system, &history, windows, note.as_deref());
+            let mut messages = crate::context::assemble(&system, planned, windows, note.as_deref());
 
             // Let the hooks shape this turn's request. A patch is not sticky: this fires again
             // on the next turn and produces a fresh answer, which is why a hook that sets
@@ -6357,7 +6433,7 @@ impl Agent {
             // re-trim of the store's history would be discarded in the same breath.
             let mut refits = 0;
             while patch.history.is_none() && refits < 2 {
-                let Some(tighter) = self.retrim_for_overflow(&system, &history, windows, sent)
+                let Some(tighter) = self.retrim_for_overflow(&system, planned, windows, sent)
                 else {
                     break;
                 };
@@ -6376,7 +6452,7 @@ impl Agent {
                 judgement = j;
                 memory_status = m;
                 let mut rebuilt =
-                    crate::context::assemble(&system, &history, windows, note.as_deref());
+                    crate::context::assemble(&system, planned, windows, note.as_deref());
                 apply_patch(&mut rebuilt, &patch);
                 // A picture the first pass described is answered from the run's cache, so the
                 // second pass costs nothing the first one did not already pay for.
@@ -18629,6 +18705,33 @@ memory = {memory:?}
         }
     }
 
+    /// Like `Blob`, but each answer is its own text — so the prune's stub pass is what shortens the
+    /// history rather than its dedup pass.
+    struct DistinctBlob;
+
+    #[async_trait]
+    impl crate::tools::Tool for DistinctBlob {
+        fn name(&self) -> &str {
+            "blob"
+        }
+        fn description(&self) -> &str {
+            "return a large, distinct result"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            let i = args
+                .get("i")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            Ok(format!("result {i}: {}", "b".repeat(3_000)))
+        }
+    }
+
     /// An agent over `provider` with `Blob` registered, planning at most `protect` turns verbatim
     /// and with no window known — so nothing is planned until a refusal makes it.
     fn blob_agent(provider: Arc<dyn ChatProvider>, dir: &std::path::Path, max: usize) -> Agent {
@@ -18659,6 +18762,96 @@ memory = {memory:?}
                 ))
             })
             .collect()
+    }
+
+    /// `#2683`: a history over the rail with reclaimable tokens in old tool results is served
+    /// pruned at the plan site — no handoff compiled, no `ContextTrimmed` event, and the request the
+    /// provider was sent is smaller than the transcript it was built from.
+    #[tokio::test]
+    async fn a_history_over_the_rail_is_pruned_at_the_plan_site_with_no_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        // Six blob turns, then the answer: enough old tool results for the prune to shorten.
+        let mut script = blob_steps(6);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        // A blob with distinct output per call, so pass 3 (the stub) is what fires rather than
+        // pass 1 (dedup of six identical results).
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        reg.register(Arc::new(DistinctBlob), Policy::Allow);
+        let mut a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            8,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        // A rail the transcript crosses but the pruned history does not: six 3 000-char results are
+        // ~4 700 estimated tokens with the framing, against a rail of 4 340; stubbed, the same
+        // history is ~2 750 and fits, so the plan drops nothing and the whole pruned history is
+        // what the provider is sent. `protect_last_n` is 6 so the planner is allowed to keep every
+        // step — with a smaller tail it would drop them for its own reason and hide the prune.
+        a = a.with_context_policy(0.7, 6, 6_200, 6_000);
+        a = a.with_prune(crate::prune::PruneConfig {
+            protect_last_n: 6,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..crate::prune::PruneConfig::default()
+        });
+        // A state directory, so the stub's spill really lands: a prune with nowhere to point leaves
+        // the result whole, which is the fallback this test is not about.
+        a = a.with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            Some(dir.path().join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the answering request");
+        let stubbed = last
+            .iter()
+            .filter(|m| {
+                m.role == Role::Tool
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|t| t.contains("cut by the context prune"))
+            })
+            .count();
+        assert!(
+            stubbed > 0,
+            "no result was stubbed by the prune at the plan site: {:?}",
+            last.iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m
+                    .content
+                    .as_deref()
+                    .map(|t| t.chars().take(60).collect::<String>()))
+                .collect::<Vec<_>>()
+        );
+        // The stub names a file that exists, so the `[#N]`-and-spill promise holds.
+        let text = last
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.content.as_deref())
+            .find(|t| t.contains("cut by the context prune"))
+            .expect("a stubbed result");
+        let named = text
+            .rsplit("the whole text is in ")
+            .next()
+            .and_then(|rest| rest.split(" and row").next())
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("the stub names the spill file");
+        assert!(
+            std::path::Path::new(named).is_file(),
+            "the stub names a file that exists: {named}"
+        );
     }
 
     /// `#2582`: the request is refused as over the endpoint's window, the same turn is planned

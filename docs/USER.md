@@ -6025,6 +6025,19 @@ attached yourself is never rewritten, and the transcript keeps every picture. A 
 anyway costs one retry with the older pictures retired, planned against 70 % of the cap when the
 answer named one, and the refusal names the size that was sent, the cap and what was done about it.
 
+Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
+`[context] prune`, on by default). Between "the history fits" and "compile the middle away" there
+used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.
+The prune shortens the history first, with no model call and no handoff, in four passes: byte-identical
+tool results are back-referenced to the newest copy; an oversized `tool_calls[].function.arguments`
+is cut; an old tool result past 400 estimated tokens is stubbed to its head and tail; older picture
+payloads are retired all but the newest three. **Every stub names the spill file it wrote and the
+`[#N]` row**, so nothing omitted is lost, and a spill that cannot be written leaves that result
+whole. The newest `protect_last_n` turns — or the newest step, in a one-turn marathon — are never
+touched at any setting, a prune that reclaims less than 500 estimated tokens does not happen at all
+(so a warm prefix cache is not rewritten for noise), and `prune = false` restores the behaviour
+before the key existed.
+
 A run that is **one prompt** — a single message followed by many tool calls — has no turn boundary
 to cut at, and compaction cuts between *steps* (an assistant message with its tool results) instead,
 with the same head and tail rules; `/compress` shrinks such a session too. The newest turn is cut

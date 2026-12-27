@@ -112,6 +112,7 @@ never learns exists.
 | `compact` | Compaction's compute half: a conversation compiled into a handoff with no model in the loop, so the same transcript twice produces the same bytes and a fact that is not in it cannot appear. `eclipse compact verify` compiles twice and re-reads every `[#N]` from its row. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `memory_bank` | `#802`: the external memory bank behind `[memory] backend = "hindsight"` — an archive on a server that is searched on demand through a tool the model chooses to call, never injected on its own. `MEMORY.md` stays the identity layer. |
+| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result to its head and tail, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill, and a stub that cannot name a file or a row leaves that message whole. |
 | `prompt_blocks` | `#244`: the standing instruction blocks that ride after the configured system prompt — how to behave with tools, which is a property of a model family rather than of the project, so it lives in a small library instead of in the user's own words. |
 | `contextbar` | The context bar: how much of the model's window the last prompt took, in one arithmetic shared by the composer's line, the full-screen read-out and the dashboard's stats row (they had three, and the dashboard's denominator was the compaction rail). |
 | `panel` | `#723`, `#1166`: the region above the composer as one stack of five sections — the plan, the background runs, the flare runs, the words typed while it works, the children it delegated — in the one order every surface draws them. |
@@ -7262,6 +7263,24 @@ arrive at the same string. The wire shape is built where the wire is built.
   and the retry plans against 70 % of it; no cap declared gives the whole picture share up). The
   refusal itself is no longer the server's JSON alone: `OpenAiProvider::explain` names the size sent,
   the cap when one was stated, and what the send path does about it.
+- **A deterministic prune stands between "it fits" and "compile the middle away"** (`#2683`). The
+  `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
+  results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
+  back-reference naming its index); cut an oversized `tool_calls[].function.arguments`; stub an old
+  tool result past `tool_result_floor_tokens` to its head and tail; retire older picture payloads
+  keeping the newest `pictures_floor`. It is pure — the caller owns the spill — and returns a fresh
+  `Vec<Message>` plus a `Pruned` count. Every stub carries `the spill file` **and** `row [#N]`,
+  `Message::seq` being the row the store already gave it; a spill that fails leaves that message
+  whole and the run does not fail. Protected is the newest `protect_last_n` turns when the history
+  has more than one turn, and the newest **step** (the last assistant message and the results
+  answering it) in a one-turn marathon — the same units `plan_windows` cuts at, so the planner and
+  the prune cannot disagree. Two floors gate the commit: `pass_floor_tokens` per pass, and
+  `min_reclaim_tokens` for the lossy passes together, so a prune that reclaims less than it changes
+  the request — and therefore any warm server prefix cache — for noise; the lossless dedup pass
+  stands unconditionally. Wired at the `plan_windows` / `plan_forced` branch in `runtime.rs`, where
+  the plan is computed: when the rail is crossed (or a compaction forced) the pruned history is
+  planned again and every downstream reader — `compiled_note`, `assemble`, the overflow retrim —
+  reads that one, so the request and its `Windows` indices cannot drift.
 - **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
   `messages_fts` row are one decision (a crash between them left a hit whose content no longer
   matched the message it names), the FTS write sits behind `db.fts` like every other one in this

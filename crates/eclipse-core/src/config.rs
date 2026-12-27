@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 36;
+pub const CONFIG_VERSION: u32 = 37;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2403,6 +2403,12 @@ pub struct ContextPolicyConfig {
     /// judgement section (capped at a quarter of this budget) is added, so 6,000 left nothing to
     /// put the decisions in.
     pub handoff_chars: usize,
+    /// Whether the deterministic prune stage runs before the planner (`#2683`).
+    ///
+    /// The rung between "the history fits" and "compile the whole middle away": a history over the
+    /// rail whose old tool results can be shortened is served pruned, with no handoff compiled and
+    /// the request's prefix left as it was. `false` is exactly the behaviour before the key existed.
+    pub prune: bool,
 }
 
 impl Default for ContextPolicyConfig {
@@ -2415,6 +2421,7 @@ impl Default for ContextPolicyConfig {
             judge_timeout_secs: 45,
             window_tokens: 0,
             handoff_chars: 12_000,
+            prune: true,
         }
     }
 }
