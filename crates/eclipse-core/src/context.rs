@@ -36,7 +36,160 @@ const MESSAGE_OVERHEAD: usize = 4;
 /// (which is what this did) lets a native turn grow the window past the budget with no compaction
 /// planned. A flat charge is coarse on purpose and errs high: the estimate only has to plan a
 /// compaction before a request is refused.
-const PICTURE_TOKENS: usize = 900;
+pub const PICTURE_TOKENS: usize = 900;
+
+/// `#2686`: the floor and ceiling a *learned* per-picture price may take. A price learned as 5 is
+/// a broken reading, not a fact, and an image cannot plausibly cost more than the window — so a
+/// sample outside this band is discarded and the previous value kept. The ceiling is the token
+/// count of a whole 32K window: past it the "price" is the server counting the *history*, not the
+/// picture, and the anchor was stale.
+pub const PICTURE_TOKENS_FLOOR: usize = 100;
+pub const PICTURE_TOKENS_CEILING: usize = 32_768;
+
+/// `#2686`: how many samples one `endpoint|model` keeps. One sample is noise — the server also
+/// caches, and `cached_tokens` moves — so the value in force is the mean of a small window.
+const PICTURE_WINDOW: usize = 4;
+
+thread_local! {
+    /// `#2686`: what one picture is charged on **this thread**, from the learned map. A cell rather
+    /// than a parameter because [`estimate_message_tokens`] is called from fifty places in four
+    /// crates — the planner, the prune, the CLI's readouts — and none of them owns the config.
+    /// Scoped by [`PicturePriceGuard`] so a price learned on one route cannot leak into the next
+    /// agent that runs on the same thread.
+    static PICTURE_PRICE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `#2686`: what one picture is charged right now: the scoped price, or [`PICTURE_TOKENS`] when
+/// nothing has been learned for the lane in force.
+pub fn picture_tokens() -> usize {
+    PICTURE_PRICE.with(|c| match c.get() {
+        0 => PICTURE_TOKENS,
+        n => n,
+    })
+}
+
+/// `#2686`: charge pictures at `tokens` on this thread until the guard drops. `0` restores the
+/// cold start, which is what [`picture_tokens`] answers then.
+pub struct PicturePriceGuard(usize);
+
+impl PicturePriceGuard {
+    /// Set the thread's picture price and remember the one it replaced.
+    pub fn new(tokens: usize) -> Self {
+        Self(PICTURE_PRICE.with(|c| c.replace(tokens)))
+    }
+}
+
+impl Drop for PicturePriceGuard {
+    fn drop(&mut self) {
+        PICTURE_PRICE.with(|c| c.set(self.0));
+    }
+}
+
+/// `#2686`: what one picture costs, learned per `endpoint|model` from the server's own prompt
+/// counts, and persisted so a fresh session starts calibrated.
+///
+/// The reading is the one already in hand: a fresh anchor is the previous response's real
+/// `prompt_tokens`, and the delta since then is text the estimator can price exactly. With `N` new
+/// pictures in the delta, the residual is their price:
+///
+/// ```text
+/// learned_per_image = (prompt_tokens_now - prompt_tokens_anchor - text_delta_tokens) / N
+/// ```
+///
+/// Every sample is kept only if `N > 0` and the residual is positive and inside
+/// [`PICTURE_TOKENS_FLOOR`]..[`PICTURE_TOKENS_CEILING`] — a negative residual means a stale anchor
+/// or a server counting something else, and learning a negative price would be worse than learning
+/// nothing. What is stored is the learned samples only, never a raw residual, so one session's
+/// numbers cannot poison another's.
+/// `#2686`: the anchor one request leaves for the next — the server's own `prompt_tokens` for it,
+/// the text estimate it was charged, and how many pictures it carried. The next request's residual
+/// is measured against these three numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureAnchor {
+    pub prompt_tokens: u64,
+    pub text_tokens: usize,
+    pub images: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PicturePrices {
+    /// `endpoint|model` → the newest accepted per-picture samples.
+    pub samples: std::collections::BTreeMap<String, Vec<f64>>,
+}
+
+impl PicturePrices {
+    /// Read the learned map, or an empty one when the file is absent or unreadable. A file that
+    /// will not parse is not a reason to fail a run — it means the session starts at cold start.
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write the learned map. Only the map, so the file is a price list and not a log.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+    }
+
+    /// The price in force for one `endpoint|model`: the mean of its samples, rounded and clamped,
+    /// or `None` when nothing has been learned — and then the caller keeps [`PICTURE_TOKENS`].
+    pub fn learned(&self, key: &str) -> Option<usize> {
+        let samples = self.samples.get(key)?;
+        if samples.is_empty() {
+            return None;
+        }
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        Some((mean.round() as usize).clamp(PICTURE_TOKENS_FLOOR, PICTURE_TOKENS_CEILING))
+    }
+
+    /// What one picture is charged on `key`: the explicit pin from `[context] picture_tokens`
+    /// when one is written, else the learned value, else [`PICTURE_TOKENS`] exactly.
+    pub fn price(&self, key: &str, pin: usize) -> usize {
+        if pin > 0 {
+            return pin;
+        }
+        self.learned(key).unwrap_or(PICTURE_TOKENS)
+    }
+
+    /// One observation taken against the previous turn's anchor (`#2686`). `text_delta` is the
+    /// change in the request's text estimate since that anchor, signed because a compaction or an
+    /// eviction can make it negative; `images` is how many *new* pictures arrived.
+    ///
+    /// Returns `true` when the sample was accepted. Every refusal keeps the previous value.
+    pub fn observe(
+        &mut self,
+        key: &str,
+        prompt_tokens_now: u64,
+        prompt_tokens_anchor: u64,
+        text_delta: i64,
+        images: u32,
+    ) -> bool {
+        if images == 0 {
+            return false;
+        }
+        let residual = prompt_tokens_now as i64 - prompt_tokens_anchor as i64 - text_delta;
+        if residual <= 0 {
+            // `#2686`: a negative residual is a stale anchor, not a negative price.
+            return false;
+        }
+        let per_image = residual as f64 / images as f64;
+        if per_image < PICTURE_TOKENS_FLOOR as f64 || per_image > PICTURE_TOKENS_CEILING as f64 {
+            return false;
+        }
+        let window = self.samples.entry(key.to_string()).or_default();
+        window.push(per_image);
+        if window.len() > PICTURE_WINDOW {
+            let drop = window.len() - PICTURE_WINDOW;
+            window.drain(..drop);
+        }
+        true
+    }
+}
 
 /// The largest tool result that stays whole inside the protected tail (`#1315`).
 ///
@@ -50,7 +203,10 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-pub fn estimate_message_tokens(m: &Message) -> usize {
+/// `#2686`: the estimator with the picture charge stated. `estimate_message_tokens` passes the
+/// price in force for this thread, and [`estimate_message_tokens_text_only`] passes `0` — which is
+/// how the anchor's text delta is measured without the pictures in it.
+pub fn estimate_message_tokens_with(m: &Message, picture_price: usize) -> usize {
     let mut chars = m.content.as_deref().map_or(0, |c| c.chars().count());
     for call in &m.tool_calls {
         chars += call.id.chars().count()
@@ -59,7 +215,9 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
     }
     let mut tokens = chars.div_ceil(4) + MESSAGE_OVERHEAD;
     for picture in &m.images {
-        tokens += PICTURE_TOKENS;
+        // `#2686`: what this lane charges for a picture — the scoped price when one has been
+        // learned or pinned, else the flat cold-start constant, which is exactly the old charge.
+        tokens += picture_price;
         // The name rides in the request beside the picture, and a stored description is re-sent as
         // text on a turn that reads it (`#346`) — both are charged where they are spent.
         tokens += estimate_text_tokens(&picture.name);
@@ -68,6 +226,18 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
         }
     }
     tokens
+}
+
+/// The estimate in force for this thread: the learned or pinned per-picture price when one is
+/// scoped, else the flat cold-start [`PICTURE_TOKENS`] (`#2686`).
+pub fn estimate_message_tokens(m: &Message) -> usize {
+    estimate_message_tokens_with(m, picture_tokens())
+}
+
+/// The same message with its pictures charged nothing — what the text of a request costs, so the
+/// residual in `PicturePrices::observe` is the pictures and only the pictures (`#2686`).
+pub fn estimate_message_tokens_text_only(m: &Message) -> usize {
+    estimate_message_tokens_with(m, 0)
 }
 
 /// The size a request body may reach, in estimated bytes, before older tool-result pictures are
@@ -560,6 +730,42 @@ pub fn compiled_tail(t: Trimmed, rail: Rail) -> String {
 /// is the recency window a person holds in their head, and it leaves the rest of the rail to the
 /// handoff and to the turn that has not been written yet.
 pub const DEFAULT_PROTECT_LAST_N: usize = 6;
+
+/// `#2684`: the share of the request a compaction has to reclaim to be worth breaking a warm
+/// prefix cache — a quarter. The same shape as `#2582`'s `OVERFLOW_MIN_SAVING_DIVISOR`: the
+/// question is not "would this help" but "does it help enough to re-pay the whole prefix".
+pub const WARM_RECLAIM_DIVISOR: usize = 4;
+
+/// `#2684`: how far past its rail a request has to be before a warm cache stops being an
+/// argument — a fifth of the rail. Past that the endpoint is close enough to refusing that a warm
+/// cache is not worth a 400.
+pub const WARM_OVERRUN_DIVISOR: usize = 5;
+
+/// `#2684`: whether a warm server prefix cache defers a compaction that would otherwise fire.
+///
+/// A warm cache is not a veto. Three rules, and the issue wrote each of them down:
+///
+/// - `Cold` or `Unknown` never defers: there is no prefix to lose, or nothing was measured, and
+///   then the rail alone decides exactly as it always did.
+/// - `Warm` defers only while the reclaim is a small share of the request (`reclaimable` below
+///   `request / WARM_RECLAIM_DIVISOR`): a compaction that halves the window is worth the prefix.
+/// - `Warm` stops deferring once the request is past its rail by more than a fifth of it: the
+///   endpoint refuses a request that is far enough over, whatever the cache holds.
+pub fn defer_for_warmth(
+    verdict: crate::usage::Verdict,
+    request: usize,
+    reclaimable: usize,
+    rail: usize,
+) -> bool {
+    if !matches!(verdict, crate::usage::Verdict::Warm { .. }) {
+        return false;
+    }
+    if reclaimable >= request / WARM_RECLAIM_DIVISOR {
+        return false;
+    }
+    let overrun = request.saturating_sub(rail);
+    !(rail > 0 && overrun >= rail / WARM_OVERRUN_DIVISOR)
+}
 
 /// Which parts of the history a request keeps once it no longer fits: the first turn
 /// (the ask, verbatim — it is the goal, and a summary of it is a guess), the last
@@ -1169,6 +1375,213 @@ mod tests {
     fn a_forced_plan_of_an_empty_history_is_empty() {
         let system = Message::system("sys");
         assert!(!plan_forced(&system, &[], 3, 0).drops_anything());
+    }
+
+    /// `#2686`: with nothing learned the estimator charges a picture exactly the flat constant —
+    /// the cold start is today's behaviour, byte for byte.
+    #[test]
+    fn with_nothing_learned_a_picture_is_still_the_flat_cold_start_price() {
+        let m = Message::user("what is this").with_image(crate::message::ImagePart {
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+            url: "data:image/png;base64,AAAA".into(),
+            seen: None,
+        });
+        assert_eq!(
+            picture_tokens(),
+            PICTURE_TOKENS,
+            "cold start is the constant"
+        );
+        let text_only = estimate_message_tokens_text_only(&m);
+        assert_eq!(
+            estimate_message_tokens(&m),
+            text_only + PICTURE_TOKENS,
+            "one picture costs exactly {PICTURE_TOKENS} with nothing learned"
+        );
+        let prices = PicturePrices::default();
+        assert_eq!(prices.learned("http://h:1/v1|m"), None);
+        assert_eq!(prices.price("http://h:1/v1|m", 0), PICTURE_TOKENS);
+    }
+
+    /// `#2686`: a learned price is what the estimator charges while it is scoped, and the scope
+    /// restores the cold start when it drops.
+    #[test]
+    fn a_learned_price_is_charged_while_it_is_scoped_and_the_cold_start_returns_after() {
+        let m = Message::user("what is this").with_image(crate::message::ImagePart {
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+            url: "data:image/png;base64,AAAA".into(),
+            seen: None,
+        });
+        let base = estimate_message_tokens_text_only(&m);
+        {
+            let _guard = PicturePriceGuard::new(3_600);
+            assert_eq!(picture_tokens(), 3_600);
+            assert_eq!(estimate_message_tokens(&m), base + 3_600);
+        }
+        assert_eq!(picture_tokens(), PICTURE_TOKENS);
+        assert_eq!(estimate_message_tokens(&m), base + PICTURE_TOKENS);
+    }
+
+    /// `#2686`: the sample arithmetic and its four refusals. `N > 0` is required, a negative
+    /// residual is a stale anchor rather than a negative price, and a price outside the sane band
+    /// is discarded — every refusal keeps the previous value.
+    #[test]
+    fn a_plausible_sample_is_learned_and_every_nonsensical_one_is_discarded() {
+        let key = "http://127.0.0.1:8080/v1|qwen-vl";
+        let mut prices = PicturePrices::default();
+        // 4 000 real tokens over an anchor that charged 200 for the text: 3 600 per picture.
+        assert!(prices.observe(key, 5_000, 1_000, 400, 1));
+        assert_eq!(prices.learned(key), Some(3_600));
+
+        // No new picture: nothing to price, and the value already learned stays.
+        assert!(!prices.observe(key, 5_000, 1_000, 400, 0));
+        assert_eq!(prices.learned(key), Some(3_600));
+
+        // A negative residual: a stale anchor, not a negative price.
+        assert!(!prices.observe(key, 400, 5_000, 0, 1));
+        assert_eq!(
+            prices.learned(key),
+            Some(3_600),
+            "a negative residual must not overwrite the learned value"
+        );
+
+        // Below the floor: 50 per picture is a broken reading.
+        assert!(!prices.observe(key, 1_050, 1_000, 0, 1));
+        // Above the ceiling: the server is counting the history, not the picture.
+        assert!(!prices.observe(key, 1_000_000, 1_000, 0, 1));
+        assert_eq!(
+            prices.learned(key),
+            Some(3_600),
+            "a sample outside the band is discarded"
+        );
+    }
+
+    /// `#2686`: the price is smoothed over a small window rather than taken from one sample, and
+    /// the value in force is clamped.
+    #[test]
+    fn the_learned_price_is_a_running_mean_of_a_small_window() {
+        let key = "http://127.0.0.1:8080/v1|qwen-vl";
+        let mut prices = PicturePrices::default();
+        // Four samples around 3 000, then a fifth far off: the oldest falls out of the window.
+        for _ in 0..4 {
+            assert!(prices.observe(key, 3_000, 0, 0, 1));
+        }
+        assert_eq!(prices.learned(key), Some(3_000));
+        assert!(prices.observe(key, 1_000, 0, 0, 1));
+        assert_eq!(
+            prices.learned(key),
+            Some(2_500),
+            "the mean of three 3 000s and one 1 000, not of the outlier alone"
+        );
+        assert_eq!(
+            prices.samples.get(key).map(Vec::len),
+            Some(PICTURE_WINDOW),
+            "the window is bounded"
+        );
+    }
+
+    /// `#2686`: the price is keyed per `endpoint|model` — the same model behind two servers has two
+    /// mmproj configs, so one host's learned price must not answer for the other's.
+    #[test]
+    fn a_learned_price_belongs_to_one_endpoint_and_model_and_no_other() {
+        let mut prices = PicturePrices::default();
+        assert!(prices.observe("http://a:1/v1|m", 3_000, 0, 0, 1));
+        assert_eq!(prices.learned("http://a:1/v1|m"), Some(3_000));
+        assert_eq!(
+            prices.learned("http://b:1/v1|m"),
+            None,
+            "another host does not inherit the price"
+        );
+        assert_eq!(prices.price("http://b:1/v1|m", 0), PICTURE_TOKENS);
+        assert_eq!(
+            prices.learned("http://a:1/v1|other-model"),
+            None,
+            "another model on the same host does not inherit it either"
+        );
+    }
+
+    /// `#2686`: the learned map survives a process restart, and what is written is the prices and
+    /// nothing else.
+    #[test]
+    fn the_learned_map_persists_across_a_restart_and_holds_no_raw_residual() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("picture-tokens.json");
+        let mut prices = PicturePrices::default();
+        assert!(prices.observe("http://a:1/v1|m", 4_000, 0, 0, 2));
+        prices.save(&path).unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("samples") && written.contains("http://a:1/v1|m"),
+            "the file holds the learned map: {written}"
+        );
+        assert!(
+            !written.contains("residual") && !written.contains("prompt_tokens"),
+            "the file must hold only the learned map, never a raw residual: {written}"
+        );
+
+        // A fresh process reads it back calibrated, not at the cold start.
+        let reloaded = PicturePrices::load(&path);
+        assert_eq!(reloaded.learned("http://a:1/v1|m"), Some(2_000));
+        assert_eq!(
+            PicturePrices::load(&dir.path().join("nothing.json")).learned("http://a:1/v1|m"),
+            None,
+            "a missing file is the cold start, not a failure"
+        );
+    }
+
+    /// `#2686`: an explicit pin wins over anything learned, and `0` means "use the learned value".
+    #[test]
+    fn an_explicit_pin_beats_the_learned_price_and_zero_uses_it() {
+        let mut prices = PicturePrices::default();
+        assert!(prices.observe("http://a:1/v1|m", 4_000, 0, 0, 2));
+        assert_eq!(
+            prices.price("http://a:1/v1|m", 1_500),
+            1_500,
+            "the pin wins"
+        );
+        assert_eq!(
+            prices.price("http://a:1/v1|m", 0),
+            2_000,
+            "0 = the learned one"
+        );
+        assert_eq!(
+            prices.price("http://b:1/v1|m", 1_500),
+            1_500,
+            "a pin is the whole lane's, learned or not"
+        );
+    }
+
+    /// `#2684`: the warm-cache gate three ways. A cold or unknown reading never defers; a warm one
+    /// defers a small reclaim; and it stops deferring once the reclaim is large or the request is
+    /// far enough past its rail that the endpoint would refuse it.
+    #[test]
+    fn a_warm_cache_defers_a_small_reclaim_and_yields_to_a_large_one_or_a_far_overrun() {
+        let warm = crate::usage::Verdict::Warm { share: 0.95 };
+        let rail = 100_000;
+        // 101 000 against a 100 000 rail: 1 % over, and the plan would reclaim 5 000 (5 % of the
+        // request) — too little to be worth re-paying a 95 % cached prefix.
+        assert!(defer_for_warmth(warm, 101_000, 5_000, rail));
+        // Nothing measured, or nothing cached: the rail alone decides, exactly as before.
+        assert!(!defer_for_warmth(
+            crate::usage::Verdict::Unknown,
+            101_000,
+            5_000,
+            rail
+        ));
+        assert!(!defer_for_warmth(
+            crate::usage::Verdict::Cold,
+            101_000,
+            5_000,
+            rail
+        ));
+        // A reclaim of a quarter of the request is worth the prefix.
+        assert!(!defer_for_warmth(warm, 100_000, 25_000, rail));
+        // A fifth of the rail over is where a warm cache stops being an argument: the endpoint
+        // refuses from there, and a refused request is worse than a re-paid prefix.
+        assert!(defer_for_warmth(warm, 119_000, 5_000, rail));
+        assert!(!defer_for_warmth(warm, 121_000, 5_000, rail));
     }
 
     #[test]

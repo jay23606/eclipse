@@ -6034,6 +6034,34 @@ with the tail rules untouched — the newest turn always stays, and a tool call 
 result. `eclipse context show -s` and `eclipse context show` print the ceiling before it bites, and
 the trim note says the message ceiling was what fired rather than the token budget.
 
+What one picture costs is **learned per lane** (`#2686`). The flat 900 estimated tokens is a
+deliberate over-estimate on average, and it is wrong in both directions: a local llama.cpp server
+with an mmproj projector tiles an image by the model's own vision config and can charge several
+times that, while a model that rescales to a fixed tile budget charges less. Every turn already
+reports the server's real `prompt_tokens`, so Eclipse compares one turn's count against the previous
+one: whatever is left after the text it can price itself is what the new pictures cost, per
+`endpoint|model` — the same model behind two servers has two projectors. A sample is kept only when
+there was at least one new picture and the number is positive and plausible; a negative residual is
+a stale anchor rather than a negative price, so it is discarded and the previous value kept. The
+value in force is the mean of the last four samples, clamped between 100 and 32 768, written to
+`<state>/picture-tokens.json` so a fresh session starts calibrated — and only the learned prices go
+in that file, never a raw residual. With nothing learned a picture still costs exactly 900.
+`eclipse context show` prints the number and where it came from, and `[context] picture_tokens`
+pins it outright for a lane that lies about itself (`0` = use the learned one).
+
+A compaction rewrites the request's prefix, so a **warm server prefix cache** is thrown away with
+it and the whole prefix is re-paid. Eclipse already records what the server's cache held on every
+turn (`cached_tokens` against `prompt_tokens`), and `[context] cache_window_secs` (300 s, `0` = off)
+is how long that reading is trusted. When the planner wants to drop something and the last turn says
+the server still holds at least half of the prompt, within that lifetime, the compaction is
+**deferred** and the run says so on one line — `compaction deferred: the prefix cache is warm (…%
+of Ns ago is still cached) and the rail is only X over Y`. It is not a veto: a compaction that would
+reclaim a quarter of the request or more still runs, and so does one where the request is more than
+a fifth of the rail over it, because a warm cache is not worth a 400. A provider that reports no
+cache activity at all defers nothing — the rail decides exactly as it did before — and the forced
+path (`/compress`, and the re-plan after an endpoint refused) is never gated, because that is a
+person asking or an endpoint that just said no. `cache_window_secs = 0` turns the gate off.
+
 Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
 `[context] prune`, on by default). Between "the history fits" and "compile the middle away" there
 used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.

@@ -6,6 +6,46 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-27
+
+The last two of the six-issue context-hygiene batch, both about the rail being honest about what a
+request really costs. The config shape goes to **39** — `context.cache_window_secs` and
+`context.picture_tokens`.
+
+### A warm prefix cache defers a compaction, and says so (`#2684`)
+
+Compaction rewrites the request's prefix, so a warm server KV cache is thrown away and the whole
+prefix is re-paid on the turn that compacts — the difference between a turn that answers in seconds
+and one that does not. Eclipse already measured that cache every turn (`cached_tokens` against
+`prompt_tokens`, persisted per session) and consulted it nowhere.
+
+`usage::Warmth` plus `usage::verdict` turn the reading into `Cold` / `Warm { share }` / `Unknown`
+against the new `[context] cache_window_secs` (300 s, `0` = the gate off, which restores today's
+behaviour exactly). A provider that reports no `cached_tokens` is `Unknown`, never `Cold`, so a route
+without prompt caching compacts on the rail alone; a reading older than the lifetime is `Cold`,
+because the entry is gone. `context::defer_for_warmth` is the gate, and it is not a veto: it defers
+only while the reclaimable middle is under a quarter of the request and the request is under a fifth
+of the rail past it — the same shape as `#2582`'s `OVERFLOW_MIN_SAVING_DIVISOR`, because a warm
+cache is not worth a 400. It runs only when the planner genuinely wants to drop something and only
+after the prune has had its turn, and a deferral holds for the whole turn; the forced path
+(`/compress` and the overflow re-plan) is never gated. The deferral is an `AgentEvent::Notice`
+naming the cache share, the age and the overrun, so every surface prints it.
+
+### A picture's price is learned per `model@host` (`#2686`)
+
+`PICTURE_TOKENS` is 900 flat. On a local llama.cpp lane with an mmproj projector the real price can
+be several times larger, so the rail planned a compaction after the provider had already refused.
+
+Every turn reports the server's real `prompt_tokens`, so the residual over the new pictures — the
+previous turn's count and the text the estimator can price itself subtracted — is their price per
+`endpoint|model`, keyed exactly as `window_key` keys a window and not by model name, because the
+same model behind two servers has two projectors. A sample is kept only with at least one new
+picture, a positive residual (a negative one is a stale anchor, not a negative price) and a figure
+inside 100..32 768, smoothed as the mean of the last four, and written to
+`<state>/picture-tokens.json` so a fresh session starts calibrated — the learned map only, never a
+raw residual. Cold start is still exactly 900. `eclipse context show` prints the number in force and
+where it came from, and `[context] picture_tokens` pins it outright for a lane that lies.
+
 ## [0.40.0] — 2026-12-27
 
 The second rail: a session can now be held to a ceiling on how many messages one request carries,

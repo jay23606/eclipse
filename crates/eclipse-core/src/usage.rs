@@ -183,10 +183,144 @@ pub fn cache_share_text(cached: u64, prompt: u64) -> Option<String> {
     Some(format!("{:.1}%", share.min(99.9)))
 }
 
+/// `#2684`: how much of the last request's prefix the server is still holding, and how long ago
+/// that reading was taken.
+///
+/// `cached` is the last turn's `cached_tokens` and `prompt` its `prompt_tokens`: together they say
+/// how much of the prefix the server still holds. `age_ms` is how long ago that turn was — a cache
+/// older than the server's lifetime holds nothing, whatever the last reading said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Warmth {
+    pub cached: u64,
+    pub prompt: u64,
+    pub age_ms: u64,
+}
+
+/// Whether the prefix rewrite a compaction costs is worth paying now (`#2684`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict {
+    /// Nothing was cached, or the reading is older than the configured lifetime: there is no
+    /// prefix to lose, so compact whenever the rail says so.
+    Cold,
+    /// The cache is warm and holding: compaction would pay for the whole prefix again.
+    Warm { share: f64 },
+    /// No reading: the provider reports no cache activity, or the gate is off. Compact as the
+    /// rail says.
+    Unknown,
+}
+
+/// `#2684`: the share of the prompt that has to come back from the server's cache before a prefix
+/// rewrite counts as breaking a warm cache. Below it the server is holding a fragment, and
+/// re-paying a fragment is no reason to send a request the endpoint will refuse.
+pub const WARM_SHARE: f64 = 0.5;
+
+/// The verdict on a cache reading (`#2684`). `lifetime_secs` is `[context] cache_window_secs`;
+/// `0` turns the gate off, and an off gate answers [`Verdict::Unknown`] whatever the reading says
+/// — which is how today's behaviour is restored exactly.
+///
+/// **No reading is not warmth.** A provider that never reports `cached_tokens` gives `None`, and
+/// `None` is `Unknown`: compaction fires on the rail alone, as it always did. Reading a missing
+/// number as "cold" would be right by accident and wrong the first time somebody inverted it.
+///
+/// **Age expires the reading.** Past the lifetime the entry is gone, so a reading that said
+/// 99 % cached five minutes ago says [`Verdict::Cold`] now.
+pub fn verdict(reading: Option<&Warmth>, lifetime_secs: u64) -> Verdict {
+    if lifetime_secs == 0 {
+        return Verdict::Unknown;
+    }
+    let Some(w) = reading else {
+        return Verdict::Unknown;
+    };
+    // A share needs both numbers: `cached_tokens` without `prompt_tokens` is a reading nobody can
+    // divide, and a guess is not a reason to defer a compaction.
+    if w.prompt == 0 {
+        return Verdict::Unknown;
+    }
+    if w.age_ms > lifetime_secs.saturating_mul(1_000) {
+        return Verdict::Cold;
+    }
+    if w.cached == 0 {
+        return Verdict::Cold;
+    }
+    let share = w.cached as f64 / w.prompt as f64;
+    if share < WARM_SHARE {
+        return Verdict::Cold;
+    }
+    Verdict::Warm { share }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `#2684`: a provider that reports no `cached_tokens` is not "cold", it is *unknown*, and an
+    /// unknown reading must not change what compaction does — the rail alone still decides.
+    #[test]
+    fn a_provider_that_reports_no_cache_at_all_is_unknown_and_not_cold() {
+        assert_eq!(verdict(None, 300), Verdict::Unknown);
+        // The gate off is the same answer whatever the reading says, which is what makes
+        // `context.cache_window_secs = 0` the pre-#2684 behaviour exactly.
+        let warm = Warmth {
+            cached: 99_000,
+            prompt: 100_000,
+            age_ms: 1_000,
+        };
+        assert_eq!(verdict(Some(&warm), 0), Verdict::Unknown);
+        // A reading nobody can divide is no reading.
+        let no_prompt = Warmth {
+            cached: 900,
+            prompt: 0,
+            age_ms: 0,
+        };
+        assert_eq!(verdict(Some(&no_prompt), 300), Verdict::Unknown);
+    }
+
+    /// `#2684`: a reading older than the configured lifetime is cold, because the entry is gone.
+    #[test]
+    fn a_reading_older_than_the_cache_window_is_cold() {
+        let warm = Warmth {
+            cached: 95_000,
+            prompt: 100_000,
+            age_ms: 299_000,
+        };
+        assert_eq!(
+            verdict(Some(&warm), 300),
+            Verdict::Warm { share: 0.95 },
+            "one second inside the window is still warm"
+        );
+        let stale = Warmth {
+            age_ms: 301_000,
+            ..warm
+        };
+        assert_eq!(verdict(Some(&stale), 300), Verdict::Cold);
+        // A lifetime long enough for the reading keeps it warm, however old it looks.
+        assert!(matches!(verdict(Some(&stale), 600), Verdict::Warm { .. }));
+    }
+
+    /// `#2684`: a cache holding a small share is not worth a deferral; one holding most of the
+    /// prompt is.
+    #[test]
+    fn a_cache_holding_a_fragment_is_cold_and_one_holding_most_of_it_is_warm() {
+        let at = |cached: u64| {
+            verdict(
+                Some(&Warmth {
+                    cached,
+                    prompt: 100_000,
+                    age_ms: 0,
+                }),
+                300,
+            )
+        };
+        assert_eq!(at(0), Verdict::Cold, "nothing cached is cold");
+        assert_eq!(at(49_999), Verdict::Cold, "just under the share");
+        assert_eq!(
+            at(50_000),
+            Verdict::Warm { share: 0.5 },
+            "half the prompt from the cache is warm"
+        );
+        assert!(matches!(at(100_000), Verdict::Warm { .. }));
+    }
 
     #[test]
     fn reads_the_openai_shape() {

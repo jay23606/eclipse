@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.40.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.41.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -7275,6 +7275,45 @@ arrive at the same string. The wire shape is built where the wire is built.
   the token arithmetic leaves whole is exactly the case the ceiling exists for. `Windows.rail`
   records which ceiling fired (`Rail::Tokens` / `Rail::Messages`), so `trim_note` and
   `compiled_tail` say the true one and the readout names it.
+- **A picture's price is learned per `endpoint|model`** (`#2686`). `PICTURE_TOKENS` (900) is the
+  cold start and stays exactly that when nothing has been learned: `estimate_message_tokens` charges
+  `context::picture_tokens()` — a thread-local scoped by `PicturePriceGuard`, set at the plan site
+  from the pin-or-learned map, so one lane's price cannot leak into the next agent on the same
+  thread. `estimate_message_tokens_with(m, price)` is the estimator with the charge stated and
+  `estimate_message_tokens_text_only` is that same function at `0`, which is how the anchor's text
+  delta is measured without the pictures in it. The reading is already in hand:
+  `PicturePrices::observe` takes the previous request's real `prompt_tokens` (the anchor, kept in
+  `Agent::picture_anchor` and moved on every turn that reports one) and computes
+  `(prompt_now - prompt_anchor - text_delta) / new_images`. A sample is accepted only when
+  `new_images > 0`, the residual is positive — a negative one means a stale anchor, or a server
+  counting something else, and a negative price is worse than no price — and the per-picture figure
+  is inside `PICTURE_TOKENS_FLOOR`..`PICTURE_TOKENS_CEILING` (100..32 768); every refusal keeps the
+  previous value. The value in force is the mean of the last `PICTURE_WINDOW` (4) samples, because
+  one sample is noise. The map is keyed by the same `endpoint|model` string `Agent::window_key`
+  builds — never by model name alone — and persisted at `<state>/picture-tokens.json`, the learned
+  samples only and never a raw residual. `[context] picture_tokens` (0 = the learned one) pins it
+  for a lane that lies; `eclipse context show` prints the number in force and where it came from.
+- **A warm prefix cache defers a compaction** (`#2684`). A compaction rewrites the request's prefix,
+  so a warm server KV cache is thrown away and the whole prefix re-paid. The reading was already
+  recorded and consulted nowhere: `usage::Warmth { cached, prompt, age_ms }` is built at the plan
+  site from the session's persisted `TurnCost` (`store.last_cost`), and `usage::verdict` answers
+  `Cold` / `Warm { share }` / `Unknown` against `[context] cache_window_secs` (300, `0` = gate off,
+  which answers `Unknown` whatever the reading says and so restores the pre-key behaviour exactly).
+  `None` is `Unknown`, never `Cold`: a provider that reports no `cached_tokens` compacts on the rail
+  alone, which is the mistake this rule exists to stop. A reading older than the lifetime is `Cold`,
+  because the entry is gone. `context::defer_for_warmth` is the gate and it is deliberately not a
+  veto: it defers only while the reclaimable middle is under `WARM_RECLAIM_DIVISOR` (4) of the
+  request — a compaction that would free a quarter of it is worth the prefix — and only while the
+  request is under `WARM_OVERRUN_DIVISOR` (5) of the rail past it, because past that the endpoint
+  refuses and a warm cache is not worth a 400 (the same shape as `#2582`'s
+  `OVERFLOW_MIN_SAVING_DIVISOR`). It runs only when the planner genuinely wants to drop something
+  and only **after** the prune has had its turn: the prune rewrites no prefix, only the text of old
+  results inside it, so a warm cache has no claim against it, and gating first would have stopped
+  the prune from ever being asked. A deferral holds for the whole turn — `retrim_for_overflow` is
+  skipped once one is taken, or the re-plan would undo it one line later; the safety net is the
+  endpoint's own 400, which re-plans as a *forced* compaction. The forced path (`compact_forced` /
+  `recovery.is_some()`) is not gated at all. The deferral is an `AgentEvent::Notice`, so the REPL,
+  the TUI, the dashboard and Telegram all print it rather than a silent skip.
 - **A deterministic prune stands between "it fits" and "compile the middle away"** (`#2683`). The
   `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
   results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
