@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.1] — 2026-12-27
+
+A repair release with one feature-sized fix: the session list named a model only when a session had
+pinned one, and named the pin when the pin disagreed with the last run, so a row could claim a model
+that never answered it and a row with no pin said nothing. Nothing in it is a config key, so the config shape does not move (**39**).
+
+### Every session row names the model and effort its last run used (`#2697`)
+
+`turn_routes` gains an `effort` column, recorded from the dial that actually built the request rather
+than from the route's configured level. A new `session_effort` table stores the level a session
+chose, so effort is per-session and survives a restart — before this it was `Dial.session.chosen`, a
+process-wide in-memory cell that a pick moved for every session and that died with the process.
+`Agent::resolve_session_target` resolves `pin > last recorded turn > lane pick > chain head`, so
+opening a session continues on what its row showed, with `model_cleared_at_ms` keeping an explicit
+clear winning over the last turn. `/api/sessions` rows carry `served.effort`, and `/api/models?session=`
+and `/api/reasoning?session=` answer from the same resolved target.
+
+Every sidebar row draws the last run's model and effort under the title: the title keeps its own
+line, `.pinmodel` becomes the second grid row in the same dim monospace register, a fallback hop is
+the one variant that looks different, and a session with no recorded turn says so instead of drawing
+nothing.
+
 ## [0.41.0] — 2026-12-27
 
 The last two of the six-issue context-hygiene batch, both about the rail being honest about what a

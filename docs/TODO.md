@@ -17,11 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.41.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). The last two of the six context-hygiene
-  issues: a warm server prefix cache defers a compaction and says so (`#2684`), and a picture's
-  price is learned per `endpoint|model` from the server's own prompt counts (`#2686`). Config shape
-  **39** (`context.cache_window_secs`, `context.picture_tokens`).
+- **0.41.1**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release on top of 0.41.0: every
+  session row in the dashboard names the model and effort its last turn actually used (`#2697`),
+  and opening that session continues on exactly that model and effort. Config shape unchanged:
+  **39**.
 - **0.40.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). Three of the six context-hygiene issues:
   a tool answer past `tools.max_output_bytes` spilled to a file the cut text names (`#2685`), an
@@ -73,6 +73,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.1** | A repair release: every session row in the dashboard names the model and effort its last turn actually used, from the newest `turn_routes` row rather than from the pin, so a row can no longer claim a model that never answered it and a row with no pin no longer says nothing (`#2697`); `turn_routes` gains an `effort` column recorded from the dial that built the request, a `session_effort` table makes the level per-session and durable, and `resolve_session_target` resolves pin > last recorded turn > lane pick > chain head so opening a session continues on what its row showed — config shape does not move (**39**) |
 | **0.41.0** | The last two of the six context-hygiene issues. A warm server prefix cache defers a compaction and the deferral is printed, naming the cache share and the reading's age — not a veto: a large reclaim or a request far past its rail still compacts, a provider that reports no cache activity is unchanged, and `/compress` is never gated (`#2684`); and a picture's price is learned per `endpoint|model` from the server's own prompt counts, smoothed and clamped, persisted so a fresh session starts calibrated, cold start still 900 (`#2686`) — config shape goes to **39** (`context.cache_window_secs`, `context.picture_tokens`) |
 | **0.40.0** | The second rail (`#2688`): `context.max_messages` caps the message count of a request beside the token rails — over it the plan drops whole turns, the tail rules intact, and the trim note says which rail fired — config shape goes to **38** (`context.max_messages`) |
 | **0.39.0** | Three of the six context-hygiene issues. A tool answer past `tools.max_output_bytes` is written whole to `<state_dir>/tool-output/<session>/<fingerprint>.txt` and the cut text names the file (`#2685`); an over-budget picture is re-encoded smaller — 1536/1024/768 px, cached by content fingerprint, mime read off the new bytes — before eviction retires it to its description (`#2687`); and a deterministic prune shortens old tool results before the planner compiles the middle away, every stub naming its spill file and its `[#N]` row (`#2683`) — config shape goes to **37** (`context.prune`) |
@@ -126,7 +127,13 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.41.0 is released**: the last two of the context-hygiene batch — a warm prefix cache defers a
+**0.41.1 is released**: every session row in the dashboard names the model and effort its last
+turn actually used, and opening the session continues on exactly that — `turn_routes` gains an
+`effort` column recorded from the dial that built the request, `session_effort` makes the level
+per-session and durable, and `resolve_session_target` resolves `pin > last recorded turn > lane pick
+> chain head` (`#2697`). Config shape does not move (**39**).
+
+**0.41.0** was released: the last two of the context-hygiene batch — a warm prefix cache defers a
 compaction and says so (`#2684`), and a picture's price is learned per `endpoint|model` (`#2686`).
 Config shape **39**. That closes the six-issue batch; nothing from it is left open.
 
