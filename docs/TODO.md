@@ -17,6 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.3**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release with one addition: a
+  notices feed says what the install has to tell you without being asked — a failed cron job, a
+  turn that died mid-tool — read by `/api/notices`, the dashboard's Notices pane, `eclipse notices`
+  and the terminal's read-out (`#2705`). Config shape unchanged: **39**.
 - **0.41.2**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair release on top of 0.41.1: how a
   turn ended is recorded with the session (`eclipse_core::verdict`, a `sessions.last_verdict`
@@ -78,6 +83,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.3** | A repair release with one addition: the notices feed — what this install has to tell you without being asked. `eclipse_core::notice` is the rule, free of the store: a `Notice` is a severity, a source (`cron`, `turn`, a plugin), a title, a body and a link to where it points, deduplicated by id — a job failing every five minutes is one row with `×N`, not N rows — with the read state on the row so a finished job counts as unread like a failed one and the badge can reach zero; producers write at the turn settle point and the cron tick, `/api/notices` is the feed and `POST /api/notices/ack` the one write, the dashboard's Notices dock button carries the count, `eclipse notices` prints it and the terminal's read-out carries `· ⚠ N notices` (`#2705`) — config shape does not move (**39**) |
 | **0.41.2** | A repair release: how a turn ended is recorded with the session rather than re-derived per front. `eclipse_core::verdict` turns the run's own ending plus the transcript's newest row into one word — `answered`, `budget`, `stopped`, `interrupted` or `failed` — so a Stop pressed between steps and a turn that died holding an unanswered tool call are told apart; `sessions` gains a `last_verdict` column with its own migration, `/api/sessions` carries `verdict`, and the dashboard row, `eclipse sessions list` and the Android app all draw the same word, with an answered turn drawing nothing (`#2701`) — config shape does not move (**39**) |
 | **0.41.1** | A repair release: every session row in the dashboard names the model and effort its last turn actually used, from the newest `turn_routes` row rather than from the pin, so a row can no longer claim a model that never answered it and a row with no pin no longer says nothing (`#2697`); `turn_routes` gains an `effort` column recorded from the dial that built the request, a `session_effort` table makes the level per-session and durable, and `resolve_session_target` resolves pin > last recorded turn > lane pick > chain head so opening a session continues on what its row showed — config shape does not move (**39**) |
 | **0.41.0** | The last two of the six context-hygiene issues. A warm server prefix cache defers a compaction and the deferral is printed, naming the cache share and the reading's age — not a veto: a large reclaim or a request far past its rail still compacts, a provider that reports no cache activity is unchanged, and `/compress` is never gated (`#2684`); and a picture's price is learned per `endpoint|model` from the server's own prompt counts, smoothed and clamped, persisted so a fresh session starts calibrated, cold start still 900 (`#2686`) — config shape goes to **39** (`context.cache_window_secs`, `context.picture_tokens`) |
@@ -132,6 +138,11 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.3 is released**: the notices feed — a failed cron job and a turn that died mid-tool are
+now said without being asked, through `eclipse_core::notice`, a `notices` table, `/api/notices`
+and `POST /api/notices/ack`, the dashboard's Notices pane, `eclipse notices` and the terminal's
+read-out (`#2705`). Config shape does not move (**39**).
 
 **0.41.2 is released**: how a turn ended is recorded with the session instead of being re-derived
 per front — `eclipse_core::verdict` turns the run's own ending plus the transcript's newest row
