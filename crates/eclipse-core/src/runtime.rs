@@ -6039,6 +6039,27 @@ Rules, and an answer that breaks them is thrown away whole:
             if let Err(e) = self.store.set_last_verdict(&session_id, &verdict) {
                 tracing::debug!(session = %session_id, error = %e, "a turn's verdict was not recorded");
             }
+            // `#2701` follow-on: the verdict is a place to *read*, not a place to be told. A turn
+            // that died mid-tool or hit its budget is raised as a notice here, at the same settle
+            // point, so the dashboard's feed — and `eclipse notices` — say so without anybody
+            // going to look at a sidebar row. An answered turn raises nothing: `from_verdict`
+            // returns `None` for it, the same rule that keeps the row unmarked.
+            //
+            // The label is the session's own, so the notice reads as the chat it came from
+            // instead of an opaque id. Best effort, like the write above: a store that cannot
+            // take a notice must not fail a turn that already happened.
+            let label = self
+                .store
+                .list()
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|s| s.id == session_id))
+                .map(|s| s.label().to_string())
+                .unwrap_or_else(|| session_id.clone());
+            if let Some(notice) = crate::notice::from_verdict(&session_id, &label, &verdict) {
+                if let Err(e) = self.store.raise_notices(vec![notice]) {
+                    tracing::debug!(session = %session_id, error = %e, "a turn's notice was not recorded");
+                }
+            }
         }
         // `#2313`: a hook is outside code and a stop has to reach the run through it, the rule
         // `#2247` set at `on_run_start` and `on_completion_call` — and this is the third site. It
@@ -10526,6 +10547,12 @@ mod tests {
         assert!(!v.kind.is_news(), "an answered turn is not news");
         assert!(v.note.is_none(), "and it carries no sentence");
         assert!(v.at_ms > 0, "it says when, not only what");
+        // `#2701` follow-on: an answered turn raises no notice. A feed that carried one row per
+        // question asked would be one row per turn, and the badge would never clear.
+        assert!(
+            a.store.notices().unwrap().is_empty(),
+            "an answered turn is not something to be told about"
+        );
     }
 
     /// `#2701`: the case this exists for. A run cancelled while the model is still holding a tool
@@ -10597,6 +10624,36 @@ mod tests {
         );
         assert_eq!(v.kind.as_str(), "interrupted");
         assert!(v.kind.is_news());
+        // `#2701` follow-on: and the same fact is raised as a notice, once, here at the settle
+        // point — so the dashboard's feed says a turn died without anybody opening the sidebar.
+        let feed = a.store.notices().unwrap();
+        assert_eq!(feed.len(), 1, "one notice for one turn: {feed:?}");
+        assert_eq!(feed[0].severity, crate::notice::Severity::Bad);
+        assert_eq!(feed[0].source, crate::notice::SOURCE_TURN);
+        assert_eq!(
+            feed[0].link,
+            Some(crate::notice::Link::Session { id: "v2".into() }),
+            "the notice points at the session it came from"
+        );
+        assert!(
+            feed[0].title.starts_with("interrupted: "),
+            "the word first, then what it happened to: {:?}",
+            feed[0].title
+        );
+        assert!(
+            !feed[0].title.ends_with("v2"),
+            "named by the session's own label, not its opaque id: {:?}",
+            feed[0].title
+        );
+        assert!(
+            feed[0].body.contains("never ran"),
+            "the notice carries the verdict's own sentence: {:?}",
+            feed[0].body
+        );
+        assert!(
+            feed[0].wants_attention(),
+            "and it is unread until somebody reads it"
+        );
     }
 
     // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------

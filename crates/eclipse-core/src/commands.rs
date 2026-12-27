@@ -171,6 +171,15 @@ pub const COMMANDS: &[Command] = &[
         help: "the background runs: what each is doing, and how it ended",
         fronts: &[Tui, Repl],
     },
+    // `#2701` follow-on: the feed of what this install has to tell you without being asked. Read
+    // only here — `eclipse notices --ack` is the write, so one command owns it.
+    Command {
+        name: "/notices",
+        aliases: &[],
+        args: Args::Unshown,
+        help: "what this install has to tell you: failed jobs, turns that died",
+        fronts: &[Tui],
+    },
     // `#723`: the region above the composer is the read-out; this is the word that expands one of
     // its sections, and, for the one section whose rows are sessions, the list `enter` acts in.
     Command {
@@ -684,6 +693,7 @@ mod tests {
                 "/stop",
                 "/bg",
                 "/tasks",
+                "/notices",
                 "/activity",
                 "/cancel",
                 "/model",
@@ -815,8 +825,9 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            // `/model` sits one more line down since `/cancel` joined the table (`#1166`).
-            col(tui.lines().nth(8).unwrap_or(""), "pick a model")
+            // `/model` sits one more line down since `/cancel` joined the table (`#1166`), and one
+            // more again since `/notices` did.
+            col(tui.lines().nth(9).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 

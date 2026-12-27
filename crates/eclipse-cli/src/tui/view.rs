@@ -2069,6 +2069,20 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(if effort.session { ACCENT } else { FAINT }),
         ));
     }
+    // `#2701` follow-on: how many notices want attention. The terminal cannot be told by a
+    // sidebar row, so the count goes on the bar that is always on screen — and only while it is
+    // above zero, because a row of a live readout is the scarcest thing in the pane. `/notices`
+    // prints the feed; the acknowledge is `eclipse notices --ack`.
+    if app.notices_unread > 0 {
+        left.push(Span::styled(
+            if app.notices_unread == 1 {
+                " · ⚠ 1 notice".to_string()
+            } else {
+                format!(" · ⚠ {} notices", app.notices_unread)
+            },
+            Style::default().fg(WARN),
+        ));
+    }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
     if app.yolo.on() {
@@ -4189,7 +4203,7 @@ mod tests {
         // A seven-row window cannot hold both ends of a table this long, so the two rows this test
         // is about are read from two windows: the ceiling, the arguments column and the help — then
         // the window following the cursor onto `/model`, which `#1166` pushed one row further down
-        // by putting `/cancel` between it and `/activity`.
+        // by putting `/cancel` between it and `/activity`, and `/notices` one more (`#2701`).
         let head = menu_lines(&menu_of(2, 1), 8, 100);
         assert_eq!(
             head.len(),
@@ -4202,7 +4216,7 @@ mod tests {
             "{text}"
         );
 
-        let lines = menu_lines(&menu_of(9, 8), 8, 100);
+        let lines = menu_lines(&menu_of(10, 9), 8, 100);
         let text = text_of(&lines);
         assert_eq!(
             lines.len(),
@@ -5149,8 +5163,8 @@ mod tests {
         app.refilter_menu();
         let total = app.menu.as_ref().expect("the menu is up").items.len();
         assert_eq!(
-            total, 29,
-            "the command list, /activity, /cancel, /restart and /upgrade included"
+            total, 30,
+            "the command list, /activity, /cancel, /restart, /upgrade and /notices included"
         );
 
         let mut term =
@@ -5167,8 +5181,8 @@ mod tests {
             "seven command rows, not three and seven of chrome:\n{screen}"
         );
         assert!(
-            screen.contains("… 22 more"),
-            "the twenty-two that did not fit are counted:\n{screen}"
+            screen.contains("… 23 more"),
+            "the twenty-three that did not fit are counted:\n{screen}"
         );
         // The band under the box is untouched: the rule, the composer and the readout.
         assert!(
@@ -5315,7 +5329,7 @@ mod tests {
             .count();
         assert_eq!(command_rows, 6, "one row fewer than at thirteen:\n{screen}");
         assert!(
-            screen.contains("… 23 more"),
+            screen.contains("… 24 more"),
             "the count stays true:\n{screen}"
         );
         assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
