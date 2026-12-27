@@ -4903,7 +4903,11 @@ async fn get_session(
         // A session written before that table existed answers with an empty map, which reads as
         // "no verdict on record" and falls back to the text.
         let marks = store.tool_outcomes(&id).map_err(Some)?;
-        Ok((msgs, marks, has_older))
+        // `#2709`: and what each call changed — the rows the call drew when it happened. A session
+        // recorded before this table existed answers empty here and the reader falls back to
+        // deriving them, the way it did for every row.
+        let changes = store.tool_changes(&id).map_err(Some)?;
+        Ok((msgs, marks, changes, has_older))
     })
     .await
     else {
@@ -4914,7 +4918,7 @@ async fn get_session(
         .into_response();
     };
     match loaded {
-        Ok((msgs, marks, has_older)) => {
+        Ok((msgs, marks, stored_changes, has_older)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -5003,12 +5007,18 @@ async fn get_session(
                                             calls::Outcome::Failed | calls::Outcome::Refused
                                         ),
                                     ));
-                                if let Some(change) = calls::change(
-                                    &c.function.name,
-                                    &c.function.arguments,
-                                    text,
-                                    st.checkpoints().as_deref(),
-                                ) {
+                                if let Some(change) = stored_changes
+                                    .get(c.id.as_str())
+                                    .and_then(|rows| calls::Change::decode(rows))
+                                    .or_else(|| {
+                                        calls::change(
+                                            &c.function.name,
+                                            &c.function.arguments,
+                                            text,
+                                            st.checkpoints().as_deref(),
+                                        )
+                                    })
+                                {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
                                 }
@@ -10785,6 +10795,87 @@ mod tests {
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#2709`: a row's `change` comes from what was recorded when the call happened, not from a
+    /// fresh derivation against the file as it is now.
+    ///
+    /// This is the half a timing test cannot prove. `before_write` diffs the snapshot against the
+    /// file *as it is on disk now*, so the same stored row answered differently once a later write
+    /// touched the same path — the earlier call's card silently showed the later edit. A change
+    /// recorded at the call and read back is the same answer forever, whatever happens to the file
+    /// afterwards, and it is the read path that also stops paying a `git diff` per row.
+    ///
+    /// The transcript here says the file was written with `one`; the store holds a change saying
+    /// something else entirely. The page must draw what was recorded — a derivation would say
+    /// something different again, and without the fix it says nothing at all.
+    #[tokio::test]
+    async fn a_replayed_row_draws_the_change_recorded_when_the_call_happened() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("write it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"notes.md","content":"one\n"}"#.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("c1", "wrote `notes.md` (1 line)"),
+            )
+            .unwrap();
+        // What the runtime recorded for this call: a diff saying a line was removed and a line was
+        // added — not the all-additions drawing a fresh derivation with no store would give.
+        let recorded = eclipse_core::changes::Change::of(vec![
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Remove,
+                old: Some(1),
+                new: None,
+                text: "before".into(),
+            },
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Add,
+                old: None,
+                new: Some(1),
+                text: "after".into(),
+            },
+        ]);
+        store
+            .set_tool_change(&id, "c1", &recorded.encode())
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let change = &body[1]["calls"][0]["change"];
+        assert_eq!(
+            change["added"], 1,
+            "the recorded change is what the row draws: {change}"
+        );
+        assert_eq!(change["removed"], 1, "and its removals survived: {change}");
+        assert_eq!(change["label"], recorded.label, "{change}");
+        assert_eq!(
+            change["rows"][0]["text"], "before",
+            "the recorded row, not a fresh derivation: {change}"
+        );
     }
 
     /// `#2143`: the live frame reads two doors for the file a call produced — the arguments of the
