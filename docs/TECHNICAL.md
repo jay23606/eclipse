@@ -244,9 +244,17 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   override `Deny`.
 - Tool output is truncated to `tools.max_output_bytes` on a character boundary with an
   `[output truncated]` marker, and the marker is counted **inside** that ceiling rather than
-  appended past it (`#2009`). A tool that builds a list of its own — `plan`, `cronjob_manage`'s
+  appended past it (`#2009`). The whole answer is written to
+  `<state_dir>/tool-output/<session>/<fingerprint>.txt` first and the cut text names that file
+  (`#2685`), so what the cap removed is one `read_file` away rather than a second command: the
+  directory is a read root, the name is an FNV-1a fingerprint of the answer so a repeat of the
+  same call is one file, and the directory caps itself at 256 files / 32 MiB oldest-first. A spill
+  that cannot be written leaves the marker alone and claims no path — a tool answer never fails
+  because a spill failed. A tool that builds a list of its own — `plan`, `cronjob_manage`'s
   `list`, `skill_view` — caps it on a line boundary at the same size before the registry ever sees
-  it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`).
+  it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`),
+  and those three are deliberately **not** spilled: the list is a readout the model can ask for
+  again with a narrower request, not the tail of a command whose run cost something.
   `skill_view` caps both halves of its answer this way: the body it renders and the linked file a
   `path` names (`#2127`). The plan's header, demoted ids and revision line are measured against that
   same cap as the steps, so the summary survives any list (`#2176`).

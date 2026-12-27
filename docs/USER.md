@@ -4002,6 +4002,33 @@ writes a row in the store the session already owns and `docs` reads the manual t
 the config, so a gate would have nothing to refuse — and a preset that forgot to allow either
 would silently break a list or a citation the model relies on.
 
+### When a tool answer is longer than the cap
+
+`[tools] max_output_bytes` (32768 by default) is still the ceiling on what the model reads, but no
+longer the ceiling on what the tool said (`#2685`). An answer over the cap is written **whole** to
+`~/.eclipse/state/tool-output/<session>/<fingerprint>.txt` first, and the cut text names that file:
+
+```
+…first 32 KiB of the run…
+[output truncated: the whole 148231 bytes are in
+ /home/you/.eclipse/state/tool-output/s-4f1a/6d5e0c9b2a7f4e11.txt — read_file opens it]
+```
+
+So the rest of a `cargo test` run or a build log is one `read_file` away instead of a second
+execution — and a second approval card, under `shell = "ask"`.
+
+- **The path in the notice is one `read_file` can open.** `<state_dir>/tool-output` is a read root.
+- **The same answer twice is one file.** The name is an FNV-1a fingerprint of the text, so re-running
+  an identical command costs nothing extra on disk.
+- **The directory bounds itself**: at most 256 files and 32 MiB across every session, oldest dropped
+  first, and never the file just named.
+- **A spill that cannot be written changes nothing.** The answer then carries the plain
+  `[output truncated]` marker with no path in it, and the turn does not fail — a tool answer never
+  fails because a spill failed. `max_output_bytes = 0` writes nothing either.
+- **Not spilled**: `plan`, `cronjob_manage list` and `skill_view`. Those three build a readout of
+  their own and cap it on a line boundary before the registry sees it (`#2014`); asking again with a
+  narrower request is the recovery, and there is no command output to lose.
+
 ### A plan the session keeps
 
 On a job with eight steps the steps used to exist only as sentences in the transcript, and the

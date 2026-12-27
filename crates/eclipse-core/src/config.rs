@@ -4599,6 +4599,12 @@ impl Config {
         if let Some(dir) = self.memory_dir(env) {
             roots.push(dir);
         }
+        // `#2685`: an over-cap tool answer is spilled here and the cut text names the file, so the
+        // directory has to be one a reader may open — a path the model is told to read and
+        // `read_file` refuses is worse than no path at all.
+        if let Ok(dir) = self.state_dir(env) {
+            roots.push(dir.join("tool-output"));
+        }
         roots.push(crate::attachments::lane_inbox_root());
         roots
     }
@@ -10825,6 +10831,12 @@ output_schema = \"schemas/plan.json\"
                     .expect("a default profile has a memory dir")
             ),
             "the identity layer is readable (`#1584`): {roots:?}"
+        );
+        assert!(
+            roots
+                .iter()
+                .any(|r| r.ends_with(std::path::Path::new("tool-output"))),
+            "the spill directory a cut tool answer names is readable (`#2685`): {roots:?}"
         );
         assert_eq!(
             roots.last(),

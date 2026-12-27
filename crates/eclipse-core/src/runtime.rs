@@ -4024,6 +4024,18 @@ impl Agent {
         })
     }
 
+    /// Where an over-cap tool answer's whole text is kept for this session (`#2685`).
+    ///
+    /// `<state_dir>/tool-output/<session>`, which `config::read_roots` makes readable so
+    /// `read_file` opens the path the cut text names. `None` when there is no state directory to
+    /// write into: the cut text then keeps today's marker and claims nothing about a file.
+    fn tool_spill(&self, session: &str) -> Option<crate::tools::Spill> {
+        self.state_dir.as_ref().map(|dir| crate::tools::Spill {
+            root: dir.join("tool-output"),
+            session: session.to_string(),
+        })
+    }
+
     /// Where pictures are kept, when this agent keeps them at all.
     pub fn with_attachments(mut self, store: Option<crate::attachments::Store>) -> Self {
         self.attachments = store;
@@ -4227,7 +4239,14 @@ impl Agent {
                 }
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
-            let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+            // `#2685`: over the cap, the whole answer is spilled to a file first and the cut text
+            // names it, so the model can read the rest instead of re-running the command.
+            let spill = self.tool_spill(id);
+            let output = crate::tools::truncate_spilling(
+                output,
+                self.tools.max_output_bytes(),
+                spill.as_ref(),
+            );
             let output = self.tools.lsp_attach(output);
             // `#1916`: the same plan `drive` applies. A replayed call's picture is stored on this
             // path too, and a picture this model cannot see would fail every later turn.
@@ -7320,7 +7339,14 @@ impl Agent {
                 // `#414`: the cap is applied after the hooks, never before — a key that ends at
                 // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
                 // let its prefix through. See `dispatch_scoped`.
-                let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+                // `#2685`: and over the cap the whole answer is spilled to a file the cut text
+                // names, so the model reads the rest instead of re-running the command.
+                let spill = self.tool_spill(session_id);
+                let output = crate::tools::truncate_spilling(
+                    output,
+                    self.tools.max_output_bytes(),
+                    spill.as_ref(),
+                );
                 // `#1621`: a language server's verdict that missed the write's own 80 ms budget is
                 // delivered here, on the next result the model reads, never as a wait.
                 let output = self.tools.lsp_attach(output);
@@ -12435,6 +12461,110 @@ mod tests {
                 )],
             })
         }
+    }
+
+    /// `#2685`: the answer the model reads is cut at `max_output_bytes` but names the file holding
+    /// the rest, and that file is inside the read roots so `read_file` opens it. Asserted on the
+    /// stored tool result, which is exactly what the model is handed.
+    #[tokio::test]
+    async fn an_over_cap_tool_answer_names_a_file_that_a_reader_can_open() {
+        use crate::tools::{Tool, ToolError, ToolOutput};
+
+        struct Loud;
+        #[async_trait]
+        impl Tool for Loud {
+            fn name(&self) -> &str {
+                "loud"
+            }
+            fn description(&self) -> &str {
+                "say a lot"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<ToolOutput, ToolError> {
+                Ok(ToolOutput {
+                    text: "line of output\n".repeat(400),
+                    images: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        let cfg = ToolsConfig {
+            max_output_bytes: 512,
+            ..ToolsConfig::default()
+        };
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(Loud), Policy::Allow);
+
+        let provider = Scripted::new(vec![
+            tool_call("c1", "loud", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            // The same directory `Config::state_dir` answers for `HOME = home`, which is what the
+            // read roots below are computed from.
+            Some(home.join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "say a lot", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+        let saved = a.store().load(&run.session_id).unwrap();
+        let text = saved
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .and_then(|m| m.content.clone())
+            .expect("the tool result is stored");
+        assert!(text.len() <= 512, "{} bytes: {text:?}", text.len());
+        let named = text
+            .rsplit("are in ")
+            .next()
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("the cut text names the spill file");
+        assert_eq!(
+            std::fs::read_to_string(named).unwrap(),
+            "line of output\n".repeat(400),
+            "the file holds the whole answer"
+        );
+        // And it is a directory a reader may open, not one the model is told about and cannot read.
+        let cfg = crate::config::Config::default();
+        let env = |k: &str| match k {
+            "HOME" => Some(home.display().to_string()),
+            _ => None,
+        };
+        assert!(
+            cfg.read_roots(&env)
+                .iter()
+                .any(|root| std::path::Path::new(named).starts_with(root)),
+            "the spill directory is a read root: {:?}",
+            cfg.read_roots(&env)
+        );
     }
 
     /// `#1916`: a picture a *tool* returned was stored without asking `sight_plan`, so on a model
