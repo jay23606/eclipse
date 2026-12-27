@@ -205,6 +205,20 @@ enum Cmd {
         action: SessionsCmd,
     },
 
+    /// What this install has to tell you without being asked: failed jobs, turns that died
+    #[command(after_help = "EXAMPLES:\n  \
+        eclipse notices              # everything that has happened\n  \
+        eclipse notices --ack all    # mark them all read\n  \
+        eclipse notices --ack <ID>   # mark one read")]
+    Notices {
+        /// Mark one notice read, or `all` for every one
+        #[arg(long, value_name = "ID")]
+        ack: Option<String>,
+        /// Print the feed as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Run several read-only agents on one task, and read the runs that were started (`#171`)
     Flares {
         #[command(subcommand)]
@@ -6322,6 +6336,85 @@ async fn real_main() -> Result<()> {
                             style.yellow("warning:")
                         ),
                     }
+                }
+            }
+        }
+        Some(Cmd::Notices { ack, json }) => {
+            let cfg = load_config(&cli)?;
+            let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+            // `--ack` is a write and answers with the feed as it now stands, so one command both
+            // reads and acknowledges; `--json` keeps the same rule the other verbs follow.
+            match ack.as_deref() {
+                Some("all") => {
+                    store.ack_all_notices()?;
+                }
+                Some(id) => {
+                    // A miss is a stale view, not a failure: the feed below says what is there.
+                    if !store.ack_notice(id)? {
+                        eprintln!(
+                            "{} no notice with that id — `eclipse notices --all` lists them",
+                            style.yellow("warning:")
+                        );
+                    }
+                }
+                None => {}
+            }
+            let feed = store.notices()?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "unread": eclipse_core::notice::unread(&feed),
+                        "notices": feed,
+                    }))?
+                );
+            } else if feed.is_empty() {
+                println!("{}", style.dim("nothing has happened: no notices"));
+            } else {
+                // One row per notice: severity, when, the headline, and where it points. Unread
+                // rows say so — that is the whole reason for reading a feed of this kind in a
+                // terminal.
+                for notice in &feed {
+                    let mark = match notice.severity {
+                        eclipse_core::notice::Severity::Bad => style.red("bad "),
+                        eclipse_core::notice::Severity::Warn => style.amber("warn"),
+                        eclipse_core::notice::Severity::Info => style.dim("info"),
+                    };
+                    let unread = if notice.wants_attention() {
+                        style.amber(" \u{25cf} ")
+                    } else {
+                        "   ".to_string()
+                    };
+                    let place = notice
+                        .link
+                        .as_ref()
+                        .map(|l| {
+                            format!(
+                                "  {} {}",
+                                style.dim(l.kind_str()),
+                                sanitize(l.target(), false)
+                            )
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{mark} {}{unread}{}{}",
+                        style.dim(&format_utc(notice.at_ms)),
+                        sanitize(&notice.headline(), false),
+                        place,
+                    );
+                    if !notice.body.is_empty() {
+                        println!(
+                            "{}",
+                            style.dim(&format!("       {}", sanitize(&notice.body, false)))
+                        );
+                    }
+                }
+                let unread = eclipse_core::notice::unread(&feed);
+                if unread > 0 {
+                    println!(
+                        "{} {unread} unread — `eclipse notices --ack all` clears them",
+                        style.dim("·")
+                    );
                 }
             }
         }

@@ -2917,7 +2917,142 @@ impl SessionStore {
         })
     }
 
-    /// Record which route and model actually served one turn (`#2425`), append-only.    ///
+    /// Every notice, newest first — and an unread one above a read one of the same weight.
+    ///
+    /// No filter, on purpose: a finished job is as much a thing to tell you about as a failed one,
+    /// and a feed that hid the ordinary case would be one whose badge could never reach zero.
+    /// Severity colours the row; it never removes it.
+    ///
+    /// A row whose `severity` or `source` this build does not know still reads as *something*
+    /// rather than being dropped: `severity` falls back to [`Severity::Info`], which colours it
+    /// quiet without hiding the fact that it happened.
+    pub fn notices(&self) -> Result<Vec<crate::notice::Notice>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id, severity, source, title, body, link, at_ms, ack_ms, count
+                   FROM notices ORDER BY at_ms DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let severity: String = r.get(1)?;
+                    let source: String = r.get(2)?;
+                    let title: String = r.get(3)?;
+                    let body: String = r.get(4)?;
+                    let link: Option<String> = r.get(5)?;
+                    let at_ms: i64 = r.get(6)?;
+                    let ack_ms: Option<i64> = r.get(7)?;
+                    let count: i64 = r.get(8)?;
+                    Ok(crate::notice::Notice {
+                        id,
+                        severity: match severity.as_str() {
+                            "bad" => crate::notice::Severity::Bad,
+                            "warn" => crate::notice::Severity::Warn,
+                            _ => crate::notice::Severity::Info,
+                        },
+                        source,
+                        title,
+                        body,
+                        link: link.and_then(|l| serde_json::from_str(&l).ok()),
+                        at_ms: at_ms.max(0) as u64,
+                        ack_ms: ack_ms.map(|v| v.max(0) as u64),
+                        count: count.max(1) as u32,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut notices = rows;
+            crate::notice::order(&mut notices);
+            Ok(notices)
+        })
+    }
+
+    /// Raise one or more notices, deduplicated by id.
+    ///
+    /// This is the only writer. A fact that has already been reported with the same id is *not*
+    /// inserted again: the existing row's count goes up and its timestamp moves forward, which is
+    /// what makes one row say "this failed twelve times" instead of twelve rows saying it once
+    /// each. `crate::notice::merge` holds that rule, so the store and the tests agree on it.
+    ///
+    /// Best effort at the call site, never fatal — the same rule the verdict write follows: a
+    /// notice that could not be stored must not fail the turn or the cron run that produced it.
+    pub fn raise_notices(&self, fresh: Vec<crate::notice::Notice>) -> Result<()> {
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.with_db(|db| {
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for notice in fresh {
+                let link = match &notice.link {
+                    Some(l) => Some(
+                        serde_json::to_string(l)
+                            .map_err(|e| Error::Session(format!("a notice link did not encode: {e}")))?,
+                    ),
+                    None => None,
+                };
+                // `ON CONFLICT` is the dedupe: one statement, no read-then-write window for a
+                // second process to slip through. The count only moves when the occurrence is
+                // genuinely newer, so a producer re-reading an old run adds nothing — and an
+                // acknowledged row raised again is unread again (`ack_ms` cleared), because the
+                // reader dismissed the old fact and this is a new one.
+                tx.execute(
+                    "INSERT INTO notices (id, severity, source, title, body, link, at_ms, ack_ms, count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 1)
+                     ON CONFLICT(id) DO UPDATE SET
+                       severity = excluded.severity,
+                       source   = excluded.source,
+                       title    = excluded.title,
+                       body     = excluded.body,
+                       link     = excluded.link,
+                       count    = CASE WHEN excluded.at_ms > notices.at_ms
+                                       THEN notices.count + 1 ELSE notices.count END,
+                       at_ms    = CASE WHEN excluded.at_ms > notices.at_ms
+                                       THEN excluded.at_ms ELSE notices.at_ms END,
+                       ack_ms   = CASE WHEN excluded.at_ms > notices.at_ms
+                                       THEN NULL ELSE notices.ack_ms END",
+                    params![
+                        notice.id,
+                        notice.severity.as_str(),
+                        notice.source,
+                        notice.title,
+                        notice.body,
+                        link,
+                        notice.at_ms as i64,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Acknowledge one notice. `Ok(false)` when there is no such row, which is a page that was
+    /// open on a notice somebody else's surface already pruned, not a failed write.
+    pub fn ack_notice(&self, id: &str) -> Result<bool> {
+        self.with_db(|db| {
+            let changed = db.conn.execute(
+                "UPDATE notices SET ack_ms = ?2 WHERE id = ?1 AND ack_ms IS NULL",
+                params![id, crate::session::now_ms() as i64],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Acknowledge every unread notice, and answer how many moved. This is `Mark all read`: the
+    /// one verb a feed of this kind cannot ship without.
+    pub fn ack_all_notices(&self) -> Result<usize> {
+        self.with_db(|db| {
+            let changed = db.conn.execute(
+                "UPDATE notices SET ack_ms = ?1 WHERE ack_ms IS NULL",
+                params![crate::session::now_ms() as i64],
+            )?;
+            Ok(changed)
+        })
+    }
+
+    /// Record which route and model actually served one turn (`#2425`), append-only.
+    ///
     /// `set_last_cost` keeps the last turn's numbers in one column and overwrites them, so
     /// "which model served turn N" was an inference from `window_tokens` and a tok/s identity.
     /// This is the answer as a row. `served_by` is `primary` when the route in force answered,
@@ -4950,6 +5085,28 @@ CREATE TABLE IF NOT EXISTS route_health (
   last_error    TEXT,
   last_at_ms    INTEGER NOT NULL DEFAULT 0
 );
+
+-- Notices: the one feed where this install says something went wrong, or finished, without
+-- being asked. A row is a fact made visible — a cron job that failed, a turn that died mid-tool —
+-- and it is stored rather than derived, so every front reads the same wording and nothing has to
+-- go looking in three stores to work out what happened.
+--
+-- `id` is the dedupe key, and it is the primary key on purpose: the same failure repeated is one
+-- row with a raised `count` and a fresh `at_ms`, not a hundred rows nobody will read. `ack_ms` is
+-- the read state: the row is the reader, there is nothing to synchronise.
+CREATE TABLE IF NOT EXISTS notices (
+  id       TEXT PRIMARY KEY,
+  severity TEXT NOT NULL,
+  source   TEXT NOT NULL,
+  title    TEXT NOT NULL,
+  body     TEXT NOT NULL DEFAULT '',
+  link     TEXT,
+  at_ms    INTEGER NOT NULL,
+  ack_ms   INTEGER,
+  count    INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS notices_by_time ON notices(at_ms DESC);
+CREATE INDEX IF NOT EXISTS notices_by_ack ON notices(ack_ms);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -5856,6 +6013,113 @@ mod tests {
         let read = store.last_verdict(&id).unwrap().unwrap();
         assert_eq!(read.kind, Kind::Interrupted);
         assert_eq!(read.kind.as_str(), "interrupted");
+    }
+
+    /// `#2701` follow-on: notices live in the store, deduplicated by id, and the feed reads them
+    /// back in the order a person scans it. This is the whole contract of the table in one test.
+    #[test]
+    fn a_notice_round_trips_dedupes_by_id_and_reads_back_in_feed_order() {
+        use crate::notice::{Link, Notice, Severity, SOURCE_CRON};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        assert!(
+            store.notices().unwrap().is_empty(),
+            "a store that never raised a notice has none to show"
+        );
+
+        let first = Notice::new(
+            "cron:job-a",
+            Severity::Bad,
+            SOURCE_CRON,
+            "job-a failed",
+            2_000,
+        )
+        .with_body("exit 1")
+        .with_link(Link::Cron {
+            job: "job-a".into(),
+        });
+        store.raise_notices(vec![first.clone()]).unwrap();
+        assert_eq!(store.notices().unwrap(), vec![first.clone()]);
+
+        // The same failure again, later: one row, count 2, the newer moment.
+        let again = Notice::new(
+            "cron:job-a",
+            Severity::Bad,
+            SOURCE_CRON,
+            "job-a failed",
+            3_000,
+        )
+        .with_body("exit 1")
+        .with_link(Link::Cron {
+            job: "job-a".into(),
+        });
+        store.raise_notices(vec![again.clone()]).unwrap();
+        let feed = store.notices().unwrap();
+        assert_eq!(feed.len(), 1, "one id is one row");
+        assert_eq!(feed[0].count, 2);
+        assert_eq!(feed[0].at_ms, 3_000);
+
+        // An ack sticks, and the notice stops being news — but the row is still there to read.
+        assert!(store.ack_notice("cron:job-a").unwrap());
+        let acked = store.notices().unwrap();
+        assert!(acked[0].ack_ms.is_some());
+        assert_eq!(crate::notice::unread(&acked), 0);
+
+        // Raised once more after being read: unread again, count 3.
+        let third = Notice::new(
+            "cron:job-a",
+            Severity::Bad,
+            SOURCE_CRON,
+            "job-a failed",
+            4_000,
+        );
+        store.raise_notices(vec![third]).unwrap();
+        let feed = store.notices().unwrap();
+        assert_eq!(feed[0].count, 3);
+        assert_eq!(feed[0].ack_ms, None);
+    }
+
+    /// A finished job is a notice like any other: one read returns everything, severity only
+    /// colours it, and an unread record counts toward the badge. This is the difference from a
+    /// "news only" feed — the badge has to be able to reach zero.
+    #[test]
+    fn a_finished_job_is_listed_and_counts_as_unread() {
+        use crate::notice::{Notice, Severity, SOURCE_CRON};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .raise_notices(vec![
+                Notice::new(
+                    "cron:ok-job",
+                    Severity::Info,
+                    SOURCE_CRON,
+                    "ok-job ran",
+                    1_000,
+                ),
+                Notice::new(
+                    "cron:bad-job",
+                    Severity::Bad,
+                    SOURCE_CRON,
+                    "bad-job failed",
+                    2_000,
+                ),
+            ])
+            .unwrap();
+        let feed = store.notices().unwrap();
+        assert_eq!(
+            feed.len(),
+            2,
+            "one read returns both, nothing is filtered out"
+        );
+        assert_eq!(
+            crate::notice::unread(&feed),
+            2,
+            "both are unread; severity does not decide whether the row exists"
+        );
+        // Newest first, and the bad one keeps its louder severity for the colour.
+        assert_eq!(feed[0].id, "cron:bad-job");
+        assert_eq!(feed[0].severity, Severity::Bad);
+        assert_eq!(feed[1].severity, Severity::Info);
     }
 
     /// A verdict nobody can parse reads as absent, never as a failure — the same rule `last_cost`

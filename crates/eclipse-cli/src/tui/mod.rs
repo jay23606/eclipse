@@ -689,6 +689,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         flares_inflight = true;
                         spawn_flares(&l, app.session.clone());
                     }
+                    // `#2701` follow-on: the notices count on the same clock. The terminal cannot
+                    // be told by a sidebar dot, so the read-out carries it — and a notice raised
+                    // by a cron tick while the pane sat idle has to reach the bar the moment it
+                    // happened, not when somebody types.
+                    spawn_notices(&l, app.session.clone());
                 }
                 // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
                 // file, and a file read four times a second to answer "is it due" is a poll no
@@ -1267,6 +1272,43 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     app.set_tasks(spawner.registry.list());
                                 }
                             },
+                            // `#2701` follow-on: print the feed. Read-only on purpose — the
+                            // acknowledge is `eclipse notices --ack`, so the terminal cannot
+                            // silently clear a notice another surface is still showing.
+                            Command::Notices => match l.agent.store().notices() {
+                                Err(e) => app.note(
+                                    NoteKind::Warn,
+                                    format!("the notices could not be read: {e}"),
+                                ),
+                                Ok(feed) if feed.is_empty() => app.note(
+                                    NoteKind::Info,
+                                    "nothing has happened: no notices",
+                                ),
+                                Ok(feed) => {
+                                    let lines: Vec<String> = feed
+                                        .iter()
+                                        .map(|n| {
+                                            let place = n
+                                                .link
+                                                .as_ref()
+                                                .map(|l| {
+                                                    format!(" — {} {}", l.kind_str(), l.target())
+                                                })
+                                                .unwrap_or_default();
+                                            format!("{}{place}", n.headline())
+                                        })
+                                        .collect();
+                                    let unread = eclipse_core::notice::unread(&feed);
+                                    app.note(
+                                        NoteKind::Warn,
+                                        format!(
+                                            "{}\n· {unread} unread — `eclipse notices --ack all` \
+                                             clears them",
+                                            lines.join("\n· ")
+                                        ),
+                                    );
+                                }
+                            },
                             // `#1166`: stop the row a person named. The flare ledger first —
                             // `cancel_flare_run` writes the flag a running run polls, which is
                             // exactly what `eclipse flares cancel` and the page's route write —
@@ -1545,6 +1587,24 @@ fn spawn_flares(l: &Loop, session: Option<String>) {
             .flare_runs_for(session.as_deref(), FLARE_ROWS)
             .ok();
         let _ = tx.send(UiEvent::Store(session, app::StoreRead::Flares(rows)));
+    });
+}
+
+/// `#2701` follow-on: how many notices want attention, read on the loop's one-second clock.
+///
+/// The same rule the flare rows follow — off the loop thread (`#1971`), because a contended store
+/// lock must not stop a frame. A store that will not answer sends `None`, which leaves the count
+/// where it was rather than claiming there is nothing to tell you.
+fn spawn_notices(l: &Loop, session: Option<String>) {
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let count = agent
+            .store()
+            .notices()
+            .ok()
+            .map(|feed| eclipse_core::notice::unread(&feed));
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Notices(count)));
     });
 }
 
@@ -3108,6 +3168,8 @@ enum Command {
     Bg(String),
     /// `/tasks`: list the background runs. Also the loop's: it reads the registry.
     Tasks,
+    /// `/notices` (`#2701` follow-on): print what this install has to tell you, read-only.
+    Notices,
     /// `/cancel <run|session>` (`#1166`): stop one row of the panel. Both kinds of fired work live
     /// behind the loop's handles — the store for a flare run's cancel flag, the task registry for a
     /// background session — so the word is parsed here and spent there.
@@ -3422,6 +3484,10 @@ fn command(app: &mut App, cmd: &str) -> Command {
             return Command::Bg(arg.to_string());
         }
         "/tasks" => return Command::Tasks,
+        // `#2701` follow-on: what this install has to tell you. A read-only print of the feed —
+        // the acknowledge is `eclipse notices --ack`, so one command owns the write and the
+        // terminal cannot silently clear what another surface is showing.
+        "/notices" => return Command::Notices,
         // `#1166`: the terminal's stop control for a panel row. The id is the one the row prints —
         // a flare run's, or a background session's — and it is checked in the loop, where the
         // store and the task registry already are.
@@ -5436,6 +5502,7 @@ mod tests {
                 "/stop",
                 "/bg",
                 "/tasks",
+                "/notices",
                 "/activity",
                 "/cancel",
                 "/model",
@@ -5572,11 +5639,12 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 29 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
-        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` and `/upgrade`
-        // beside `/gateway` (`#1612`, `#1613`), and this asserts the menu shows every command the
-        // interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 29, "back to the bare slash");
+        // 30 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), `/restart` and `/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`), and `/notices` after `/tasks` (`#2701`), and this
+        // asserts the menu shows every command the interface has rather than a number that
+        // happens to be right.
+        assert_eq!(menu_names(&a).len(), 30, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -5603,7 +5671,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            29,
+            30,
             "and all the way back to everything"
         );
 
@@ -5619,10 +5687,10 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 29: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
-        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart`/`/upgrade`
-        // beside `/gateway` (`#1612`, `#1613`).
-        assert_eq!(menu_names(&a).len(), 29);
+        // 30: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), `/restart`/`/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`), and `/notices` after `/tasks` (`#2701`).
+        assert_eq!(menu_names(&a).len(), 30);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

@@ -94,6 +94,10 @@ pub enum StoreRead {
     Flares(Option<Vec<eclipse_core::session::FlareRunRow>>),
     Plan(Option<eclipse_core::plans::Plan>),
     Children(Vec<eclipse_core::tools_delegate::ChildRun>),
+    /// `#2701` follow-on: how many notices want attention. `None` is a read that failed, and the
+    /// count is left alone rather than flattened to zero — a read-out that cannot answer must not
+    /// claim there is nothing to tell you.
+    Notices(Option<usize>),
 }
 
 /// A tool waiting for a decision. The reply channel is how the approval reaches the
@@ -633,6 +637,12 @@ pub struct App {
     /// the run: a flare started by another process — the dashboard, a shell — is the same work, and
     /// the ledger is the only place that knows about all of them.
     pub flares: Vec<eclipse_core::session::FlareRunRow>,
+    /// `#2701` follow-on: how many notices want attention, as the read-out above the prompt draws
+    /// it. Read off the store on the same clock the background rows are, rather than only when
+    /// `/notices` is typed — the point of the count is that the terminal says something went
+    /// wrong without being asked. Only the count: the feed itself is printed by `/notices` and
+    /// acknowledged with `eclipse notices --ack`, so there is one writer and not two.
+    pub notices_unread: usize,
     /// Which sections of the panel above the composer are drawn with their rows, indexed by
     /// `eclipse_core::panel::Kind::index`. The plan opens at rest — it is the section `#657`
     /// built — and the other four cost one line until something opens them, or until they have
@@ -1157,6 +1167,7 @@ impl App {
             tasks: Vec::new(),
             children: Vec::new(),
             flares: Vec::new(),
+            notices_unread: 0,
             panel_open: [true, false, false, false, false],
             checkpoints: None,
         }
@@ -1567,6 +1578,15 @@ impl App {
                 self.children = rows;
                 true
             }
+            // A read that failed says nothing, the same rule the flare rows follow.
+            StoreRead::Notices(Some(count)) => {
+                if count == self.notices_unread {
+                    return false;
+                }
+                self.notices_unread = count;
+                true
+            }
+            StoreRead::Notices(None) => false,
         }
     }
 
