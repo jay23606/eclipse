@@ -13510,6 +13510,12 @@ mod tests {
         let a = a.with_context_budget(
             crate::context::estimate_text_tokens(&specs) + 8 + 1000 + 1200 + 300,
         );
+        // `#2683`: what this test asserts is the *handoff's* record, so the prune — which shortens
+        // the same history with no handoff at all — is off. That is what the key is for.
+        let a = a.with_prune(crate::prune::PruneConfig {
+            enabled: false,
+            ..crate::prune::PruneConfig::default()
+        });
         let events = Mutex::new(Vec::new());
         let run = a
             .run(
