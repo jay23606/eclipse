@@ -534,11 +534,16 @@ pub async fn run(
             if let Some(first) = problems.first() {
                 notice = notice.with_body(first.clone());
             }
-            // Best effort: a store that cannot be opened — a fresh install with no state dir, a
-            // read-only one — must not fail a job that already ran. The outcome is on disk in
-            // `cron.json` either way, and nothing in this tick is worth a failed exit over it.
+            // Best effort, and only when there is a store to write to: opening one would create
+            // the file, and a tick on a fresh install has to leave `state/` exactly as it found it
+            // — `a_script_job_runs_with_no_agent_and_no_session` pins that, because a script job is
+            // a command and not a conversation. A notice about a cron run outlives a fresh install
+            // anyway: the outcome is in `cron.json`, and the next store that opens reads it.
             if let Ok(dir) = cfg.sessions_dir(&process_env) {
-                let _ = eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);
+                if eclipse_core::session::db_path(&dir).exists() {
+                    let _ =
+                        eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);
+                }
             }
         }
 
