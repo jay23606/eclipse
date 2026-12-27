@@ -4460,6 +4460,33 @@ impl Agent {
         })
     }
 
+    /// `#2709`: keep what this call changed, while the store still knows the answer.
+    ///
+    /// A `write_file`'s rows depend on what was there *before* the call, which is only true at the
+    /// moment the call happened: the checkpoint store answers `before_write` about the file as it
+    /// is now, so a later write to the same path rewrites the earlier row's diff. Recording the
+    /// change here is what makes a replayed row draw what the call did, and what takes a
+    /// snapshot-wide `git diff` off the session-read path.
+    ///
+    /// Best effort by design: a call whose change cannot be recorded is a call that draws no rows
+    /// on replay — the same as a session recorded before this table existed — and never a turn
+    /// that fails over a presentation fact.
+    fn record_tool_change(
+        &self,
+        session: &str,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        result: &str,
+    ) {
+        let store = self.tools.checkpoints().map(|c| c.as_ref());
+        if let Some(change) = crate::changes::change(name, arguments, result, store) {
+            let _ = self
+                .store
+                .set_tool_change(session, call_id, &change.encode());
+        }
+    }
+
     /// Where pictures are kept, when this agent keeps them at all.
     pub fn with_attachments(mut self, store: Option<crate::attachments::Store>) -> Self {
         self.attachments = store;
@@ -4678,7 +4705,7 @@ impl Agent {
             scope.turn_results.push(&name, &output);
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
-                name,
+                name: name.clone(),
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
@@ -4686,6 +4713,15 @@ impl Agent {
             self.store.append(id, &msg)?;
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            // `#2709`: a call that ran on resume is a call that changed something — record it the
+            // same way the live loop does, so a replayed transcript draws its rows too.
+            self.record_tool_change(
+                id,
+                &call.id,
+                &name,
+                &call.function.arguments,
+                msg.content.as_deref().unwrap_or(""),
+            );
             history.push(msg);
             // The answer has been spent: the transcript carries it now, and a row left behind
             // would let a second resume replay a call that already ran twice.
@@ -8075,6 +8111,18 @@ impl Agent {
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                // `#2709`: and what the call changed, computed **now** — not on every read. A
+                // `write_file`'s rows used to be re-derived from the checkpoint store at read time,
+                // which answered about the file as it is afterwards (so one later write silently
+                // rewrote an earlier row's diff) and cost a whole snapshot's `git diff` per row.
+                // The change is a fact about this call, so it is written beside the verdict.
+                self.record_tool_change(
+                    session_id,
+                    &call.id,
+                    name,
+                    &call.function.arguments,
+                    msg.content.as_deref().unwrap_or(""),
+                );
                 let mut msg = msg;
                 msg.seq = Some(seq as u64);
                 history.push(msg);
@@ -11374,6 +11422,92 @@ mod tests {
             })
             .count();
         assert_eq!(warnings, 1, "one sentence per cycle, not one per lap");
+    }
+
+    /// `#2709`: a turn that rewrites a file records what the call changed, beside the verdict.
+    ///
+    /// The write half of the fix. `GET /api/sessions/:id` and `blocks_from` read this row instead
+    /// of re-deriving the diff from the checkpoint store — which answered about the file as it is
+    /// *now* rather than as the call left it, and cost a whole snapshot's `git diff` per row.
+    /// Without this record the read paths have nothing to read and fall back to that derivation.
+    ///
+    /// A real checkpoint store is attached so the answer is a *diff* and not `Unknown`: the file
+    /// existed before the write, so the line the call destroyed is among the recorded rows.
+    #[tokio::test]
+    async fn a_turn_that_writes_a_file_records_what_the_call_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // A marker so the directory is its own project, and the file the write replaces.
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+        std::fs::write(ws.join("out.txt"), "before\n").unwrap();
+
+        let cp = Arc::new(crate::checkpoints::Checkpoints::new(
+            &Config::default().checkpoints,
+            dir.path().join("checkpoints"),
+            ws.clone(),
+        ));
+        // The snapshot `before_call` takes before the write — the store's copy of `before`.
+        assert!(cp.capture_file(&ws.join("out.txt"), "before write_file"));
+
+        let mut reply = Message::assistant("writing");
+        reply.tool_calls = vec![crate::message::ToolCall {
+            id: "call_w".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: r#"{"path":"out.txt","content":"after\n"}"#.into(),
+            },
+        }];
+        let p = Scripted::new(vec![reply, Message::assistant("done")]);
+        let tools = ToolRegistry::from_config(
+            &ToolsConfig {
+                write_file: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+            ws.clone(),
+        )
+        .with_checkpoints(cp);
+        let a = Agent::new(
+            p,
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+
+        a.run(None, "write it", &DenyAll, &|_| {}).await.unwrap();
+
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let recorded = a.store().tool_changes(&id).unwrap();
+        let rows = recorded
+            .get("call_w")
+            .unwrap_or_else(|| panic!("the call's change is recorded: {recorded:?}"));
+        let change = crate::changes::Change::decode(rows).expect("the rows read back");
+        // A rewrite is a diff: the line the call destroyed is a removal, the one it wrote is an
+        // addition. An all-additions drawing is the lie `#1611` exists to prevent.
+        assert!(
+            change
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::diff::Kind::Remove && r.text == "before"),
+            "the removed line is in the recorded rows: {change:?}"
+        );
+        assert!(
+            change
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::diff::Kind::Add && r.text == "after"),
+            "the added line is in the recorded rows: {change:?}"
+        );
     }
 
     /// `#2315`: the same write spelled with its JSON keys in the other order is the same write.
