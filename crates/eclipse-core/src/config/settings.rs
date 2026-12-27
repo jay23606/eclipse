@@ -942,6 +942,7 @@ pub fn about(path: &str) -> &'static str {
         ("context.max_messages", "Ceiling on the number of messages one request may carry; over it the history is planned down to it too; 0 = off"),
         ("context.protect_last_n", "Turns kept verbatim at the tail; 0 is read as 1"),
         ("context.protect_last_tokens", "Tokens the verbatim tail may spend; unset = a quarter of the window, 0 = no budget (a turn count bounds it)"),
+        ("context.picture_tokens", "Estimated tokens one picture costs; 0 = the price learned per endpoint|model, else the flat 900"),
         ("context.prune", "Shorten old tool results before the planner compiles the middle away: no handoff, no prefix rewrite, every stub names a spill file; false = off"),
         ("context.window_tokens", "Model window in tokens for `compact_at` (skips endpoint probe when set); 0 = use advertised window or none; `provider.context_budget_tokens` overrides"),
         // [gateway]

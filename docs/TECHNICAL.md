@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.40.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.41.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -7275,6 +7275,24 @@ arrive at the same string. The wire shape is built where the wire is built.
   the token arithmetic leaves whole is exactly the case the ceiling exists for. `Windows.rail`
   records which ceiling fired (`Rail::Tokens` / `Rail::Messages`), so `trim_note` and
   `compiled_tail` say the true one and the readout names it.
+- **A picture's price is learned per `endpoint|model`** (`#2686`). `PICTURE_TOKENS` (900) is the
+  cold start and stays exactly that when nothing has been learned: `estimate_message_tokens` charges
+  `context::picture_tokens()` — a thread-local scoped by `PicturePriceGuard`, set at the plan site
+  from the pin-or-learned map, so one lane's price cannot leak into the next agent on the same
+  thread. `estimate_message_tokens_with(m, price)` is the estimator with the charge stated and
+  `estimate_message_tokens_text_only` is that same function at `0`, which is how the anchor's text
+  delta is measured without the pictures in it. The reading is already in hand:
+  `PicturePrices::observe` takes the previous request's real `prompt_tokens` (the anchor, kept in
+  `Agent::picture_anchor` and moved on every turn that reports one) and computes
+  `(prompt_now - prompt_anchor - text_delta) / new_images`. A sample is accepted only when
+  `new_images > 0`, the residual is positive — a negative one means a stale anchor, or a server
+  counting something else, and a negative price is worse than no price — and the per-picture figure
+  is inside `PICTURE_TOKENS_FLOOR`..`PICTURE_TOKENS_CEILING` (100..32 768); every refusal keeps the
+  previous value. The value in force is the mean of the last `PICTURE_WINDOW` (4) samples, because
+  one sample is noise. The map is keyed by the same `endpoint|model` string `Agent::window_key`
+  builds — never by model name alone — and persisted at `<state>/picture-tokens.json`, the learned
+  samples only and never a raw residual. `[context] picture_tokens` (0 = the learned one) pins it
+  for a lane that lies; `eclipse context show` prints the number in force and where it came from.
 - **A warm prefix cache defers a compaction** (`#2684`). A compaction rewrites the request's prefix,
   so a warm server KV cache is thrown away and the whole prefix re-paid. The reading was already
   recorded and consulted nowhere: `usage::Warmth { cached, prompt, age_ms }` is built at the plan

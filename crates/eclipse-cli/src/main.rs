@@ -2515,6 +2515,42 @@ fn windows_for(
 /// the rail: over it, the planner had no boundary it could cut at, and saying so by name is the
 /// point — the readout printed "everything fits" for a session 4,584 tokens past its rail
 /// (`#2582`).
+/// `#2686`: the one line `context show` prints about what a picture costs on this lane, and where
+/// that number came from. The learned map is read off the state directory, the same file the
+/// runtime writes, so the readout and the rail cannot disagree.
+fn picture_price_line(
+    cfg: &eclipse_core::config::Config,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    use eclipse_core::context::{PicturePrices, PICTURE_TOKENS};
+    if cfg.context.picture_tokens > 0 {
+        return format!(
+            "{} estimated tokens per picture, pinned by `[context] picture_tokens = {}`",
+            cfg.context.picture_tokens, cfg.context.picture_tokens
+        );
+    }
+    let key = format!(
+        "{}|{}",
+        cfg.provider.base_url.trim_end_matches('/'),
+        cfg.provider.model
+    );
+    let learned = cfg
+        .state_dir(env)
+        .ok()
+        .map(|dir| PicturePrices::load(&dir.join("picture-tokens.json")))
+        .and_then(|prices| prices.learned(&key));
+    match learned {
+        Some(price) => format!(
+            "{price} estimated tokens per picture, learned for `{key}` from this server's own \
+             prompt counts (`[context] picture_tokens = 0` uses it)"
+        ),
+        None => format!(
+            "{PICTURE_TOKENS} estimated tokens per picture — the flat cold start; nothing has \
+             been learned for `{key}` yet"
+        ),
+    }
+}
+
 fn describe_windows(
     messages: usize,
     estimate: usize,
@@ -5667,6 +5703,11 @@ async fn real_main() -> Result<()> {
                     handoff / 4,
                     cfg.context.handoff_chars
                 );
+                // `#2686`: what one picture costs this lane — the pin, the learned price for the
+                // `endpoint|model` in force, or the flat cold start. A number a person cannot read
+                // is a number nobody checks, and the flat 900 is precisely the claim a llama.cpp
+                // lane with an mmproj projector falsifies.
+                println!("# picture: {}", picture_price_line(&cfg, &process_env));
                 // `#2593`: the pass goes where `[provider] judge` names, else `aux`, else the
                 // route the run starts on — this line named `aux` and told a config with
                 // `judge = "ovms"` and no `aux` that the call went to the primary route.
@@ -8081,6 +8122,52 @@ mod tests {
             pad(&shown, cells(&shown)),
             shown,
             "no padding it does not need"
+        );
+    }
+    /// `#2686`: `context show` names what a picture costs this lane and where the number came
+    /// from — the pin, the price learned for the `endpoint|model` in force, or the flat cold start.
+    /// A number a person cannot read is one nobody checks.
+    #[test]
+    fn context_show_names_what_a_picture_costs_and_where_that_came_from() {
+        let home = tempfile::tempdir().unwrap();
+        let env = |k: &str| (k == "HOME").then(|| home.path().display().to_string());
+        let mut cfg = eclipse_core::config::Config::default();
+        cfg.provider.base_url = "http://127.0.0.1:8080/v1".into();
+        cfg.provider.model = "qwen-vl".into();
+
+        // Cold start: nothing learned and no pin — the flat constant, named as such.
+        let cold = picture_price_line(&cfg, &env);
+        assert!(
+            cold.contains("900") && cold.contains("nothing has been learned"),
+            "{cold}"
+        );
+        assert!(
+            cold.contains("http://127.0.0.1:8080/v1|qwen-vl"),
+            "the line names the key the price belongs to: {cold}"
+        );
+
+        // A pin wins, and the line says who set it.
+        cfg.context.picture_tokens = 1_500;
+        let pinned = picture_price_line(&cfg, &env);
+        assert!(
+            pinned.contains("1500") && pinned.contains("picture_tokens"),
+            "{pinned}"
+        );
+        cfg.context.picture_tokens = 0;
+
+        // A learned price, written where the runtime writes it, is what the line prints.
+        let dir = cfg.state_dir(&env).unwrap();
+        let mut prices = eclipse_core::context::PicturePrices::default();
+        assert!(prices.observe("http://127.0.0.1:8080/v1|qwen-vl", 4_000, 0, 0, 1));
+        prices.save(&dir.join("picture-tokens.json")).unwrap();
+        let learned = picture_price_line(&cfg, &env);
+        assert!(
+            learned.contains("4000") && learned.contains("learned for"),
+            "the learned price is the one printed, and it says where it came from: {learned}"
+        );
+        assert!(
+            !learned.contains("900"),
+            "the cold-start constant must not be printed over a learned price: {learned}"
         );
     }
 }
