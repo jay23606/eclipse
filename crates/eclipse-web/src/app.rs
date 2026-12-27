@@ -1564,6 +1564,11 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // `#505`: what the loaders complained about. Read-only and re-read on every call, so a
         // fixed skill disappears without a restart — the same `Report` the CLI prints, one shape.
         .route("/api/problems", get(list_problems))
+        // `#2701` follow-on: the notices feed — what this install has to tell you that you did not
+        // ask about. One read of one table, and one write for the acknowledgement: a notice is
+        // history, so nothing here creates or deletes one.
+        .route("/api/notices", get(list_notices))
+        .route("/api/notices/ack", post(ack_notices))
         .route("/api/mcp", get(list_mcp).post(add_mcp))
         // `put` beside the `delete` (`#517`): the path is the one the pane already knows, and an
         // edit is not a remove followed by an add — the writer keeps the entry's own lines.
@@ -6194,6 +6199,103 @@ async fn list_problems(State(st): State<Shared>) -> Response {
         "checked": report.checked,
     }))
     .into_response()
+}
+
+/// `GET /api/notices` — what this install has to tell you without being asked.
+///
+/// One table, one read, and the two numbers a surface needs: how many are unread, and the rows
+/// themselves. No filter: a finished job is as much a notice as a failed one, and a feed that hid
+/// the ordinary case would be one whose badge could never reach zero.
+///
+/// A store that cannot be read is a 500 with the reason rather than an empty feed: "nothing to
+/// tell you" and "the store said no" are different facts, and drawing the first when the second
+/// is true is the failure mode this whole feature exists to remove.
+async fn list_notices(State(st): State<Shared>) -> Response {
+    let store = st.store.clone();
+    let read = blocking(move || store.notices()).await;
+    let Some(read) = read else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    match read {
+        Ok(notices) => Json(json!({
+            "unread": eclipse_core::notice::unread(&notices),
+            "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// One notice as the page and the app read it. The wire shape is the rule's own fields plus the
+/// two derived things a surface would otherwise recompute: `unread` (whether it still wants
+/// attention) and `headline` (the title with the count folded in).
+fn notice_json(n: &eclipse_core::notice::Notice) -> serde_json::Value {
+    json!({
+        "id": n.id,
+        "severity": n.severity.as_str(),
+        "unread": n.wants_attention(),
+        "source": n.source,
+        "title": n.title,
+        "headline": n.headline(),
+        "body": n.body,
+        "link": n.link,
+        "at_ms": n.at_ms,
+        "ack_ms": n.ack_ms,
+        "count": n.count,
+    })
+}
+
+/// `POST /api/notices/ack` — mark one notice read, or every one of them.
+///
+/// `{"id": "..."}` acknowledges that row; `{"all": true}` is `Mark all read`. Both answer with the
+/// feed as it now stands, so the page never has to guess what the write did — the same shape the
+/// list read gives, from the same `notice_json`.
+async fn ack_notices(State(st): State<Shared>, Json(body): Json<serde_json::Value>) -> Response {
+    let all = body.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    // `all` and `id` are the two verbs, and an empty body is neither: refusing it keeps a typo
+    // from quietly acknowledging the whole feed.
+    if !all && id.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "say which notice to acknowledge (`id`), or `all` to acknowledge every one",
+        )
+        .into_response();
+    }
+    let store = st.store.clone();
+    let write = blocking(move || {
+        if all {
+            store.ack_all_notices()?;
+        } else if let Some(id) = id {
+            // `Ok(false)` is not a failure: a page open on a notice already acknowledged by
+            // another surface is a stale view, and the feed below says so.
+            store.ack_notice(&id)?;
+        }
+        store.notices()
+    })
+    .await;
+    let Some(write) = write else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the write; try again",
+        )
+        .into_response();
+    };
+    match write {
+        Ok(notices) => Json(json!({
+            "unread": eclipse_core::notice::unread(&notices),
+            "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 /// `GET /api/mcp` — every server the load would start, with where it is declared, what it
@@ -12752,6 +12854,17 @@ mod tests {
             .unwrap()
     }
 
+    /// `#2701` follow-on: the notices acknowledgement, as the page posts it.
+    fn ack_req(body: &str) -> HttpRequest<Body> {
+        HttpRequest::post("/api/notices/ack")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
     /// A provider endpoint on a real socket, answering `GET /models` with these names and, when
     /// a window is given, the `context_length` each one advertises. The picker is then tested
     /// against an HTTP reply rather than a canned list, which is the only way to see that the
@@ -15268,7 +15381,7 @@ mod tests {
     /// Cron, MCP, Problems, Bots and Flares panes — and `#jump` scrolled a log that was not there.
     #[test]
     fn every_pane_that_takes_the_column_hides_the_stats_row() {
-        for pane in ["cron", "mcp", "problems", "bots", "flares"] {
+        for pane in ["cron", "mcp", "problems", "notices", "bots", "flares"] {
             let head = format!("main.{pane} #log,");
             let at = INDEX_HTML
                 .find(&head)
@@ -16285,6 +16398,86 @@ mod tests {
             row("fresh")["verdict"].is_null(),
             "a session that never settled a turn has no verdict to report"
         );
+    }
+
+    /// `#2701` follow-on: `/api/notices` is the feed, `unread` is the number on the dot, and
+    /// `POST /api/notices/ack` is the one write — with `all` as `Mark all read`.
+    ///
+    /// Both rows come back, the finished job included: the feed does not filter by severity, so
+    /// the badge (not seen yet) can reach zero, and reading it is how you clear it.
+    #[tokio::test]
+    async fn the_notices_feed_counts_unread_and_acknowledges() {
+        use eclipse_core::notice::{Notice, Severity, SOURCE_CRON};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .raise_notices(vec![
+                Notice::new("cron:ok", Severity::Info, SOURCE_CRON, "ok ran", 1_000),
+                Notice::new("cron:bad", Severity::Bad, SOURCE_CRON, "bad failed", 2_000),
+            ])
+            .unwrap();
+
+        let app = router(Arc::new(authed(None, store.clone(), "m", None)));
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/notices", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            body["unread"], 2,
+            "a finished job counts the same as a failed one until it is read"
+        );
+        assert_eq!(
+            body["notices"].as_array().unwrap().len(),
+            2,
+            "nothing is filtered out of the feed"
+        );
+        assert_eq!(body["notices"][0]["id"], "cron:bad", "newest first");
+        assert_eq!(body["notices"][0]["severity"], "bad");
+        assert_eq!(body["notices"][0]["unread"], true);
+        assert_eq!(body["notices"][0]["count"], 1);
+        assert_eq!(
+            body["notices"][1]["severity"], "info",
+            "the finished job is coloured quiet, not hidden"
+        );
+
+        // Mark one read: the count drops and the row stays.
+        let r = app
+            .clone()
+            .oneshot(ack_req(r#"{"id":"cron:bad"}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let after: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(after["unread"], 1, "the acknowledge took one off the dot");
+        assert!(
+            after["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["id"] == "cron:bad" && n["unread"] == false),
+            "acknowledging is not deleting"
+        );
+
+        // `all` clears the rest, and then the badge is at zero — which is the point.
+        let r = app
+            .clone()
+            .oneshot(ack_req(r#"{"all":true}"#))
+            .await
+            .unwrap();
+        let done: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(done["unread"], 0, "the dot can reach zero");
+        assert_eq!(
+            done["notices"].as_array().unwrap().len(),
+            2,
+            "and the history is still there to read"
+        );
+
+        // An empty body is neither verb: it must not quietly acknowledge the feed.
+        let r = app.oneshot(ack_req("{}")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     /// `#2425`: the model pill names the route and model that served the last turn when it was a
@@ -21163,7 +21356,7 @@ mod tests {
     #[test]
     fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
         let rule = INDEX_HTML
-            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #settings, #logout button {")
+            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #notices, #settings, #logout button {")
             .nth(1)
             .expect("the dock row rule names flares and tasks");
         assert!(rule.contains("background:transparent"), "{rule}");
@@ -21171,11 +21364,14 @@ mod tests {
         assert!(rule.contains("border:0"), "{rule}");
         assert!(rule.contains("border-radius:9px"), "{rule}");
         assert!(
-            INDEX_HTML
-                .contains("#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on,"),
+            INDEX_HTML.contains(
+                "#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on, #notices.on,"
+            ),
             "the flares and background buttons have the open state the rest have"
         );
-        for view in ["cron", "bots", "flares", "tasks", "mcp", "problems"] {
+        for view in [
+            "cron", "bots", "flares", "tasks", "mcp", "problems", "notices",
+        ] {
             assert!(
                 INDEX_HTML.contains(&format!("#{view}:hover")),
                 "the {view} row has the hover state the rest have"

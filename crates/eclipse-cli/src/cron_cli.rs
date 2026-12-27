@@ -504,6 +504,49 @@ pub async fn run(
             &state.jobs.get(&job.name).cloned().unwrap_or_default(),
         )?;
 
+        // `#2701` follow-on: a job that did not do what it was for is news. The outcome is already
+        // in `cron.json` and the answer already in a run log — two places nobody opens — so the
+        // same fact is raised once, here, where the tick knows both.
+        //
+        // Deduplicated by `cron:<job>`: a job failing every five minutes for a day is one notice
+        // with a raised count, not 288 rows (`crate::notice::merge` holds that rule). Best effort:
+        // a store that cannot take the notice must not fail a job that already ran.
+        {
+            let outcome = state
+                .jobs
+                .get(&job.name)
+                .and_then(|s| s.last_outcome.clone())
+                .unwrap_or_default();
+            let severity = eclipse_core::notice::cron_severity(&outcome);
+            // `info` is a record and is stored too, so "no notices" means "nothing happened"
+            // rather than "only the interesting things are kept". A surface filters it out.
+            let title = format!("{}: {}", job.name, outcome);
+            let mut notice = eclipse_core::notice::Notice::new(
+                format!("cron:{}", job.name),
+                severity,
+                eclipse_core::notice::SOURCE_CRON,
+                title,
+                finished as u64,
+            )
+            .with_link(eclipse_core::notice::Link::Cron {
+                job: job.name.clone(),
+            });
+            if let Some(first) = problems.first() {
+                notice = notice.with_body(first.clone());
+            }
+            // Best effort, and only when there is a store to write to: opening one would create
+            // the file, and a tick on a fresh install has to leave `state/` exactly as it found it
+            // — `a_script_job_runs_with_no_agent_and_no_session` pins that, because a script job is
+            // a command and not a conversation. A notice about a cron run outlives a fresh install
+            // anyway: the outcome is in `cron.json`, and the next store that opens reads it.
+            if let Ok(dir) = cfg.sessions_dir(&process_env) {
+                if eclipse_core::session::db_path(&dir).exists() {
+                    let _ =
+                        eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);
+                }
+            }
+        }
+
         if json {
             records.push(serde_json::json!({
                 "name": job.name,

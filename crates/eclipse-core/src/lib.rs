@@ -46,6 +46,7 @@ pub mod message;
 pub mod migrate;
 pub mod naming;
 pub mod netguard;
+pub mod notice;
 pub mod palette;
 pub mod panel;
 pub mod paste;
