@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.3] — 2026-12-27
+
+A repair release with one addition: a turn that died mid-tool and a cron job that failed at 03:45
+were both facts in a store nobody opens, so both were found — if at all — by going and looking.
+Now a **notices** feed says so without being asked. Nothing in it is a config key, so the config shape does not move and this build ships **39**.
+
+### A notices feed: what this install has to tell you without being asked (`#2705`)
+
+`eclipse_core::notice` is the rule, free of the store so it is tested without one: a `Notice` is a
+`severity` (`info`/`warn`/`bad`), a `source` (`cron`, `turn`, a plugin), a `title`, a `body` and a
+`link` to where it points — a session, a cron job, a path. Two rules keep the feed readable.
+
+**Deduplicated by id.** A job failing every five minutes for a day is one notice with `×288` and a
+fresh timestamp, not 288 rows; an occurrence that is not newer changes nothing, so a producer
+re-reading an old run cannot inflate it. **Read state is the row's** (`ack_ms`): `unread` means
+*not seen yet*, whatever the severity, so a finished job counts the same as a failed one and the
+badge can reach zero. Severity colours the row; it never removes it from the feed. An answered turn
+is the one thing that raises nothing — one row per question asked would be one row per turn.
+
+Producers write where the fact is already decided: the turn settle point in `run_scoped` (a
+non-`answered` verdict) and the cron tick (a job's outcome). `GET /api/notices` is the feed and its
+unread count, `POST /api/notices/ack` the one write (`{"id"}` or `{"all": true}`); the dashboard's
+Notices dock button carries the count and its pane links to where a notice points; `eclipse
+notices [--ack <id|all>] [--json]` prints the same feed; and the terminal's read-out carries
+`· ⚠ N notices` with `/notices` to print the list.
+
 ## [0.41.2] — 2026-12-27
 
 A repair release: a session recorded what each turn *did* — route, model, tokens, effort — and
