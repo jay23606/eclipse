@@ -561,6 +561,45 @@ pub fn compiled_tail(t: Trimmed, rail: Rail) -> String {
 /// handoff and to the turn that has not been written yet.
 pub const DEFAULT_PROTECT_LAST_N: usize = 6;
 
+/// `#2684`: the share of the request a compaction has to reclaim to be worth breaking a warm
+/// prefix cache — a quarter. The same shape as `#2582`'s `OVERFLOW_MIN_SAVING_DIVISOR`: the
+/// question is not "would this help" but "does it help enough to re-pay the whole prefix".
+pub const WARM_RECLAIM_DIVISOR: usize = 4;
+
+/// `#2684`: how far past its rail a request has to be before a warm cache stops being an
+/// argument — a fifth of the rail. Past that the endpoint is close enough to refusing that a warm
+/// cache is not worth a 400.
+pub const WARM_OVERRUN_DIVISOR: usize = 5;
+
+/// `#2684`: whether a warm server prefix cache defers a compaction that would otherwise fire.
+///
+/// A warm cache is not a veto. Three rules, and the issue wrote each of them down:
+///
+/// - `Cold` or `Unknown` never defers: there is no prefix to lose, or nothing was measured, and
+///   then the rail alone decides exactly as it always did.
+/// - `Warm` defers only while the reclaim is a small share of the request (`reclaimable` below
+///   `request / WARM_RECLAIM_DIVISOR`): a compaction that halves the window is worth the prefix.
+/// - `Warm` stops deferring once the request is past its rail by more than a fifth of it: the
+///   endpoint refuses a request that is far enough over, whatever the cache holds.
+pub fn defer_for_warmth(
+    verdict: crate::usage::Verdict,
+    request: usize,
+    reclaimable: usize,
+    rail: usize,
+) -> bool {
+    if !matches!(verdict, crate::usage::Verdict::Warm { .. }) {
+        return false;
+    }
+    if reclaimable >= request / WARM_RECLAIM_DIVISOR {
+        return false;
+    }
+    let overrun = request.saturating_sub(rail);
+    if rail > 0 && overrun >= rail / WARM_OVERRUN_DIVISOR {
+        return false;
+    }
+    true
+}
+
 /// Which parts of the history a request keeps once it no longer fits: the first turn
 /// (the ask, verbatim — it is the goal, and a summary of it is a guess), the last
 /// `protect_last_n` turns (the live state) and at most `tail_budget_tokens` of them, and
@@ -1169,6 +1208,37 @@ mod tests {
     fn a_forced_plan_of_an_empty_history_is_empty() {
         let system = Message::system("sys");
         assert!(!plan_forced(&system, &[], 3, 0).drops_anything());
+    }
+
+    /// `#2684`: the warm-cache gate three ways. A cold or unknown reading never defers; a warm one
+    /// defers a small reclaim; and it stops deferring once the reclaim is large or the request is
+    /// far enough past its rail that the endpoint would refuse it.
+    #[test]
+    fn a_warm_cache_defers_a_small_reclaim_and_yields_to_a_large_one_or_a_far_overrun() {
+        let warm = crate::usage::Verdict::Warm { share: 0.95 };
+        let rail = 100_000;
+        // 101 000 against a 100 000 rail: 1 % over, and the plan would reclaim 5 000 (5 % of the
+        // request) — too little to be worth re-paying a 95 % cached prefix.
+        assert!(defer_for_warmth(warm, 101_000, 5_000, rail));
+        // Nothing measured, or nothing cached: the rail alone decides, exactly as before.
+        assert!(!defer_for_warmth(
+            crate::usage::Verdict::Unknown,
+            101_000,
+            5_000,
+            rail
+        ));
+        assert!(!defer_for_warmth(
+            crate::usage::Verdict::Cold,
+            101_000,
+            5_000,
+            rail
+        ));
+        // A reclaim of a quarter of the request is worth the prefix.
+        assert!(!defer_for_warmth(warm, 100_000, 25_000, rail));
+        // A fifth of the rail over is where a warm cache stops being an argument: the endpoint
+        // refuses from there, and a refused request is worse than a re-paid prefix.
+        assert!(defer_for_warmth(warm, 119_000, 5_000, rail));
+        assert!(!defer_for_warmth(warm, 121_000, 5_000, rail));
     }
 
     #[test]

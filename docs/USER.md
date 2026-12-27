@@ -6034,6 +6034,19 @@ with the tail rules untouched — the newest turn always stays, and a tool call 
 result. `eclipse context show -s` and `eclipse context show` print the ceiling before it bites, and
 the trim note says the message ceiling was what fired rather than the token budget.
 
+A compaction rewrites the request's prefix, so a **warm server prefix cache** is thrown away with
+it and the whole prefix is re-paid. Eclipse already records what the server's cache held on every
+turn (`cached_tokens` against `prompt_tokens`), and `[context] cache_window_secs` (300 s, `0` = off)
+is how long that reading is trusted. When the planner wants to drop something and the last turn says
+the server still holds at least half of the prompt, within that lifetime, the compaction is
+**deferred** and the run says so on one line — `compaction deferred: the prefix cache is warm (…%
+of Ns ago is still cached) and the rail is only X over Y`. It is not a veto: a compaction that would
+reclaim a quarter of the request or more still runs, and so does one where the request is more than
+a fifth of the rail over it, because a warm cache is not worth a 400. A provider that reports no
+cache activity at all defers nothing — the rail decides exactly as it did before — and the forced
+path (`/compress`, and the re-plan after an endpoint refused) is never gated, because that is a
+person asking or an endpoint that just said no. `cache_window_secs = 0` turns the gate off.
+
 Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
 `[context] prune`, on by default). Between "the history fits" and "compile the middle away" there
 used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.

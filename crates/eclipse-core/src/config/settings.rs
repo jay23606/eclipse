@@ -934,6 +934,7 @@ pub fn about(path: &str) -> &'static str {
         ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default) is one summary row with its count, `full` every block, `hidden` none; `/reasoning` overrides it"),
         ("cli.tool_display", "How tool calls are drawn in the terminal and the REPL: `folded` (default) is the phrase row, `full` adds the command block and the arguments, `hidden` no row"),
         // [context]
+        ("context.cache_window_secs", "Seconds the server's prefix cache is assumed to live before a compaction stops deferring to it; 0 = gate off"),
         ("context.compact_at", "0–1 share of the window (`context.window_tokens`, else server-advertised) that triggers compaction; 0 = off; `provider.context_budget_tokens` overrides"),
         ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff replacing dropped turns (minimum 200; refused below)"),
         ("context.judge", "Spend one bounded model call (via `provider.judge`/`aux`) to summarize why dropped turns went as they did; false = deterministic only"),

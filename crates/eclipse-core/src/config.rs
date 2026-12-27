@@ -2417,6 +2417,16 @@ pub struct ContextPolicyConfig {
     /// whether the history is even allowed to grow. Over it, the plan drops whole turns until the
     /// request is at the ceiling, with the tail rules untouched.
     pub max_messages: usize,
+    /// How long the server's prefix cache is assumed to survive, in seconds (`#2684`).
+    ///
+    /// A compaction rewrites the request's prefix, so a warm cache is thrown away and the whole
+    /// prefix is re-paid; this is the reading that says the cache is not warm any more. `0`
+    /// disables the gate, which is exactly the behaviour before the key existed.
+    ///
+    /// 300 is the lifetime the shipped tools assume: llama.cpp keeps a slot's KV for as long as
+    /// the process lives and nothing evicts it on a clock, so the number is a guess about *idle*
+    /// time rather than a fact about the server — which is why it is a key.
+    pub cache_window_secs: u64,
 }
 
 impl Default for ContextPolicyConfig {
@@ -2431,6 +2441,7 @@ impl Default for ContextPolicyConfig {
             handoff_chars: 12_000,
             prune: true,
             max_messages: 0,
+            cache_window_secs: 300,
         }
     }
 }

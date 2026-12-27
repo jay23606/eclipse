@@ -671,6 +671,10 @@ pub struct Agent {
     /// site, not at build time: the planner is a free function with a thread-local rail, and the
     /// thread that drives a run is not the thread that built the agent.
     max_messages: usize,
+    /// `#2684`: how long the server's prefix cache is assumed to survive, from
+    /// `[context] cache_window_secs`. `0` is the gate off — exactly the behaviour before the key
+    /// existed.
+    cache_window_secs: u64,
     /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
     /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
     protect_last_tokens: Option<usize>,
@@ -1405,6 +1409,7 @@ impl Agent {
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             prune: crate::prune::PruneConfig::default(),
             max_messages: 0,
+            cache_window_secs: 0,
             protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
@@ -1824,6 +1829,9 @@ impl Agent {
             // compile error here rather than a silent default.
             prune: self.prune.enabled,
             max_messages: crate::context::count_rail(),
+            // Not this call's business either: the warm-cache gate is read at the plan site with
+            // the session's own reading, never from a policy object.
+            cache_window_secs: self.cache_window_secs,
         };
         policy.budget_reserving(self.context_window(), self.reply_reservation())
     }
@@ -2171,6 +2179,14 @@ impl Agent {
     /// The message-count ceiling (`#2688`), from `[context] max_messages`. `0` is off.
     pub fn with_max_messages(mut self, max_messages: usize) -> Self {
         self.max_messages = max_messages;
+        self
+    }
+
+    /// How long the server's prefix cache is assumed to survive (`#2684`), from
+    /// `[context] cache_window_secs`. `0` is the gate off: no reading is consulted and compaction
+    /// fires on the rail alone, exactly as before the key existed.
+    pub fn with_cache_window_secs(mut self, secs: u64) -> Self {
+        self.cache_window_secs = secs;
         self
     }
 
@@ -3922,6 +3938,8 @@ impl Agent {
         })
         // `#2688`: the second rail, off unless the file asks for one.
         .with_max_messages(cfg.context.max_messages)
+        // `#2684`: how long a prefix-cache reading is worth deferring a compaction to.
+        .with_cache_window_secs(cfg.context.cache_window_secs)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -6367,6 +6385,74 @@ impl Agent {
             // Everything that reads the history the plan was made against reads this one, so a
             // pruned request and its `Windows` indices cannot disagree. A separate name rather than
             // a shadow: `history` is still the transcript, and the round below pushes to it.
+            // `#2684`: the request's prefix is about to be rewritten, and a warm server prefix cache
+            // would be thrown away with it — the whole prefix re-paid on the turn that compacts,
+            // and the compiled handoff re-sent on every turn after. The reading is the last turn's
+            // own, already persisted: `cached_tokens` against `prompt_tokens` says how much of the
+            // prefix the server is still holding, and `at_ms` says how long ago that was.
+            //
+            // Only when the planner actually wants to drop something, and only after the prune
+            // above has had its turn: a history the prune made fit drops nothing here, so there is
+            // nothing to defer. That ordering is deliberate — the prune rewrites no prefix (only
+            // the text of old results inside it), so a warm cache has no claim against it.
+            let mut warm_deferred = false;
+            if !forced_now && windows.drops_anything() {
+                let reading = self
+                    .store
+                    .last_cost(session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| {
+                        Some(crate::usage::Warmth {
+                            cached: c.cached_tokens?,
+                            prompt: c.prompt_tokens?,
+                            age_ms: crate::session::now_ms().saturating_sub(c.at_ms),
+                        })
+                    });
+                let verdict = crate::usage::verdict(reading.as_ref(), self.cache_window_secs);
+                let reclaimable: usize = history
+                    [windows.head_end.min(history.len())..windows.tail_start.min(history.len())]
+                    .iter()
+                    .map(crate::context::estimate_message_tokens)
+                    .sum();
+                let request = request_tokens(&history, spec_tokens)
+                    + crate::context::estimate_message_tokens(&system);
+                if crate::context::defer_for_warmth(
+                    verdict,
+                    request,
+                    reclaimable,
+                    self.context_budget(),
+                ) {
+                    if let crate::usage::Verdict::Warm { share } = verdict {
+                        // A sentence, not a silent skip: a session that keeps growing past its rail
+                        // because a cache is warm is a session a person has to be able to see the
+                        // reason for. The age is the reading's own, so "why is it still warm" has an
+                        // answer on the line.
+                        let age_s = reading.map_or(0, |r| r.age_ms / 1_000);
+                        let rail = self.context_budget();
+                        on_event(AgentEvent::Notice(format!(
+                            "compaction deferred: the prefix cache is warm ({:.0}% of {age_s}s ago \
+                             is still cached) and the rail is only {} over {} — a rewrite would \
+                             re-pay the whole prefix for a small reclaim",
+                            share * 100.0,
+                            request.saturating_sub(rail),
+                            rail,
+                        )));
+                        tracing::info!(
+                            session = %session_id,
+                            turn = turn + 1,
+                            cache_share = share,
+                            age_secs = age_s,
+                            request,
+                            reclaimable,
+                            rail,
+                            "a warm prefix cache deferred a compaction the rail alone would have run"
+                        );
+                        windows = crate::context::Windows::default();
+                        warm_deferred = true;
+                    }
+                }
+            }
             let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
             let mut trimmed = windows.dropped;
             let mut note = None;
@@ -6460,7 +6546,12 @@ impl Agent {
             // `history` is not re-planned at all: `apply_patch` puts it back a line later, so a
             // re-trim of the store's history would be discarded in the same breath.
             let mut refits = 0;
-            while patch.history.is_none() && refits < 2 {
+            // `#2684`: a deferral holds for the whole turn. `retrim_for_overflow` re-plans the same
+            // history when a late addition (the note, a hook's documents) puts the request back
+            // over the rail, and it would undo a deferral one line after it was decided — the
+            // gate exists for this turn, and the safety net under a deferral is the endpoint's own
+            // 400, which re-plans as a *forced* compaction and is never gated.
+            while patch.history.is_none() && refits < 2 && !warm_deferred {
                 let Some(tighter) = self.retrim_for_overflow(&system, planned, windows, sent)
                 else {
                     break;
@@ -18886,6 +18977,250 @@ memory = {memory:?}
         assert!(
             std::path::Path::new(named).is_file(),
             "the stub names a file that exists: {named}"
+        );
+    }
+
+    /// `#2684`: a seeded session parked just over its rail, with the tool specs and system prompt
+    /// making up most of the request so the reclaimable middle is a small share of it. That is the
+    /// shape the warm-cache gate exists for; with a request far over its rail the gate would yield
+    /// for its own reason and hide the rule under test.
+    fn near_rail_agent(
+        provider: Arc<dyn ChatProvider>,
+        dir: &std::path::Path,
+        cache_window_secs: u64,
+    ) -> (Agent, Vec<Message>) {
+        let mut seeded: Vec<Message> = Vec::new();
+        for i in 0..20 {
+            seeded.push(Message::user(format!("q{i} {}", "x".repeat(400))));
+            seeded.push(Message::assistant(format!("a{i} {}", "y".repeat(400))));
+        }
+        let turn_cost: usize = seeded[..2]
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        let probe = agent_with(provider, dir, 3).with_context_budget(1);
+        let used = crate::context::estimate_message_tokens(&Message::system("sys"))
+            + probe.tool_spec_tokens();
+        let a = probe
+            .with_context_budget(used + 18 * turn_cost + 50)
+            .with_context_policy(0.5, 18, 0, 6_000)
+            .with_cache_window_secs(cache_window_secs);
+        (a, seeded)
+    }
+
+    /// The last turn's persisted cost, as the plan site reads it.
+    fn seed_reading(dir: &std::path::Path, cost: crate::session::TurnCost) {
+        let store = SessionStore::new(dir.join("sessions"));
+        store.ensure_row("s").unwrap();
+        store.set_last_cost("s", &cost).unwrap();
+    }
+
+    /// What the provider was sent, and every notice the run said.
+    async fn run_and_read(a: &Agent, provider: &Arc<Scripted>) -> (String, Vec<String>) {
+        let events = std::sync::Mutex::new(Vec::new());
+        a.run(Some("s"), "next", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        let seen = provider.seen.lock().unwrap();
+        let sent = seen.last().expect("one request was made");
+        let system = sent
+            .iter()
+            .find(|m| m.role == Role::System)
+            .and_then(|m| m.content.clone())
+            .unwrap_or_default();
+        let said: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        (system, said)
+    }
+
+    /// `#2684`: a warm prefix cache defers a compaction the rail alone would have run, and the
+    /// deferral is a sentence a person reads rather than a silent skip. The reading is the
+    /// persisted `last_cost` — the last turn's own `cached_tokens` against its `prompt_tokens`.
+    #[tokio::test]
+    async fn a_warm_prefix_cache_defers_a_compaction_the_rail_alone_would_have_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms().saturating_sub(2_000),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(960),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (system, said) = run_and_read(&a, &p).await;
+        assert!(
+            !system.contains("[compiled") && !system.contains("trimmed"),
+            "the history was rewritten despite a warm cache: {system}"
+        );
+        assert!(
+            said.iter()
+                .any(|t| t.contains("compaction deferred") && t.contains("96%")),
+            "the deferral is not visible to a person: {said:?}"
+        );
+        assert!(
+            said.iter().any(|t| t.contains("2s ago")),
+            "the sentence does not name the reading age: {said:?}"
+        );
+    }
+
+    /// `#2684`: no reading is not warmth. A provider that never reports `cached_tokens` keeps
+    /// today's behaviour exactly — `None` → `Unknown` → compact on the rail alone, no new gate.
+    /// The same history, one persisted reading short, must compact where the test above deferred.
+    #[tokio::test]
+    async fn a_provider_that_reports_no_cache_activity_compacts_on_the_rail_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms(),
+                prompt_tokens: Some(1_000),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (system, said) = run_and_read(&a, &p).await;
+        assert!(
+            system.contains("[compiled") || system.contains("trimmed"),
+            "with no cache reading the rail alone must still shorten the request: {system}"
+        );
+        assert!(
+            !said.iter().any(|t| t.contains("compaction deferred")),
+            "an unknown reading must not defer: {said:?}"
+        );
+    }
+
+    /// `#2684`: a reading older than `[context] cache_window_secs` is cold — the entry is gone — so
+    /// the same history compacts as it would with no reading at all.
+    #[tokio::test]
+    async fn a_reading_older_than_the_cache_window_compacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms().saturating_sub(600_000),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(960),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (system, said) = run_and_read(&a, &p).await;
+        assert!(
+            system.contains("[compiled") || system.contains("trimmed"),
+            "a reading past its lifetime is cold and must not defer: {system}"
+        );
+        assert!(
+            !said.iter().any(|t| t.contains("compaction deferred")),
+            "a cold reading must not say it deferred: {said:?}"
+        );
+    }
+
+    /// `#2684`: a request far enough past its rail compacts whatever the cache holds — a warm
+    /// cache is not worth a 400 from an endpoint that would refuse the request.
+    #[tokio::test]
+    async fn a_request_far_over_the_rail_compacts_even_with_a_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        // A rail of 1 000 against a history many tens of thousands of tokens over it.
+        let a = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 3)
+            .with_context_policy(0.5, 2, 0, 6_000)
+            .with_cache_window_secs(300);
+        a.set_advertised_window(2_000);
+        assert_eq!(a.context_budget(), 1_000);
+
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for i in 0..6 {
+            store
+                .append("s", &Message::user(format!("q{i} {}", "x".repeat(400))))
+                .unwrap();
+            store
+                .append(
+                    "s",
+                    &Message::assistant(format!("a{i} {}", "y".repeat(400))),
+                )
+                .unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms().saturating_sub(1_000),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(999),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (system, said) = run_and_read(&a, &p).await;
+        assert!(
+            system.contains("[compiled") || system.contains("trimmed"),
+            "a request far over its rail must compact warm cache or not: {system}"
+        );
+        assert!(
+            !said.iter().any(|t| t.contains("compaction deferred")),
+            "the overrun must not be deferred: {said:?}"
+        );
+    }
+
+    /// `#2684`: the forced path ignores the warm-cache gate entirely. `/compress` is a person
+    /// asking, and the overflow re-plan is an endpoint that just refused; neither may be deferred.
+    #[tokio::test]
+    async fn a_forced_compaction_is_never_deferred_by_a_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
+        // `/compress` armed before the turn.
+        a.compress_now();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms(),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(999),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (system, said) = run_and_read(&a, &p).await;
+        assert!(
+            system.contains("[compiled"),
+            "`/compress` was deferred by a warm cache: {system}"
+        );
+        assert!(
+            !said.iter().any(|t| t.contains("compaction deferred")),
+            "the forced path said it deferred: {said:?}"
         );
     }
 
