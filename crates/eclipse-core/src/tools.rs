@@ -1621,48 +1621,10 @@ impl Spill {
 /// Bound the spill directory: at most [`SPILL_KEEP_FILES`] files and [`SPILL_KEEP_BYTES`] bytes
 /// across every session, oldest dropped first and the file just named never one of them.
 ///
-/// A directory that only grows is its own problem, and the sweep is the `checkpoints` shape —
-/// self-capping in place — rather than a new retention pass somewhere else. Nothing here fails a
-/// run: a spill that cannot be trimmed is still a spill that was written.
+/// A directory that only grows is its own problem. The sweep is shared with the re-encode cache
+/// (`#2687`) — one implementation, so the two directories cannot drift apart in what they keep.
 fn sweep_spill(root: &std::path::Path, keep: &std::path::Path) {
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let Ok(sessions) = std::fs::read_dir(root) else {
-        return;
-    };
-    for session in sessions.flatten() {
-        let Ok(entries) = std::fs::read_dir(session.path()) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
-            }
-            let when = meta
-                .modified()
-                .or_else(|_| meta.accessed())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            files.push((entry.path(), meta.len(), when));
-        }
-    }
-    let mut count = files.len();
-    let mut bytes: u64 = files.iter().map(|(_, len, _)| *len).sum();
-    if count <= SPILL_KEEP_FILES && bytes <= SPILL_KEEP_BYTES {
-        return;
-    }
-    files.sort_by_key(|(_, _, when)| *when);
-    for (path, len, _) in files {
-        if count <= SPILL_KEEP_FILES && bytes <= SPILL_KEEP_BYTES {
-            break;
-        }
-        if path == keep {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            count -= 1;
-            bytes = bytes.saturating_sub(len);
-        }
-    }
+    crate::attachments::sweep_files(root, SPILL_KEEP_FILES, SPILL_KEEP_BYTES, keep);
 }
 
 /// Truncate to `max` bytes, naming in the cut text the file that holds what was cut (`#2685`).

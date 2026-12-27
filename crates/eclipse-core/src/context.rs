@@ -213,6 +213,109 @@ pub fn evict_older_pictures(messages: &mut [Message], budget: usize, floor: usiz
     evicted
 }
 
+/// One re-encode step: a data URL and the step index, answering the new mime and data URL — or
+/// `None` when this step cannot make that picture smaller.
+///
+/// A named type rather than a bare `&dyn Fn(...)` so the call site and the signature read as one
+/// thing, and so a test's stand-in helper and [`crate::attachments::Reencoder::shrink`] are
+/// interchangeable by construction.
+pub type Shrink<'a> = dyn Fn(&str, usize) -> Option<(String, String)> + 'a;
+
+/// What [`reencode_older_pictures`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reencoded {
+    /// How many pictures were sent at a lower quality or size.
+    pub pictures: usize,
+    /// How many messages were rewritten.
+    pub messages: usize,
+    /// Estimated bytes the request lost.
+    pub bytes: usize,
+}
+
+/// Shrink older tool-result pictures until the request's estimated body fits `budget` bytes
+/// (`#2687`): the first attempt at a body over the cap, before [`evict_older_pictures`] retires the
+/// pixels outright.
+///
+/// The order matters and it is the whole point of the issue. Losing a picture's bytes is the most
+/// expensive thing this send path can do — the model can re-read a file, but it cannot re-see a
+/// screenshot, and its description is a lossy summary written earlier. The same picture smaller is
+/// strictly better than the picture gone, so this pass runs first and eviction stays the backstop.
+///
+/// Oldest first, one step at a time: each carrier is moved to the next smaller edge and the body
+/// re-measured, so the request keeps as much picture as the budget can pay for. `shrink` answers
+/// `(mime, data_url)` or `None`; `None` (no helper, a failed re-encode, nothing gained) leaves the
+/// picture exactly as it was for the eviction that follows.
+///
+/// Rules the same as eviction's: a picture a **person** attached (`Role::User`) is reserved and
+/// never rewritten, the newest `floor` tool carriers are sheltered while that is enough to fit, and
+/// the store keeps every picture — this is the send-path copy only.
+pub fn reencode_older_pictures(
+    messages: &mut [Message],
+    budget: usize,
+    floor: usize,
+    shrink: &Shrink<'_>,
+) -> Reencoded {
+    let mut total = estimate_body_bytes(messages);
+    if budget == 0 || total <= budget {
+        return Reencoded::default();
+    }
+    let carriers: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Tool && !m.images.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if carriers.is_empty() {
+        return Reencoded::default();
+    }
+    let sheltered = floor.min(carriers.len());
+    let mut done = Reencoded::default();
+    // Distinct carriers, not steps: one picture walked three steps smaller is one picture the
+    // model was shown at lower quality, and a count that said three would read as three pictures.
+    let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    // The newest `floor` carriers are sheltered **while that is enough to fit**, exactly as
+    // eviction shelters them: the picture a turn is looking at is the live state. Past every step
+    // on the older ones the shelter has to give, because the provider's answer to a body that is
+    // still too large is a 413, not a warning.
+    for reach in [carriers.len().saturating_sub(sheltered), carriers.len()] {
+        for step in 0..crate::attachments::REENCODE_STEPS {
+            if total <= budget {
+                return done;
+            }
+            for &i in &carriers[..reach] {
+                if total <= budget {
+                    return done;
+                }
+                let message = &mut messages[i];
+                let before = picture_wire_bytes(message);
+                let mut changed = false;
+                for picture in message.images.iter_mut() {
+                    if let Some((mime, url)) = shrink(&picture.url, step) {
+                        // The mime has to move with the bytes: `Message::wire_content` builds the
+                        // data URL's type from this field, so a stale one is a malformed body.
+                        picture.mime = mime;
+                        picture.url = url;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let after = picture_wire_bytes(message);
+                    total = total.saturating_sub(before.saturating_sub(after));
+                    if touched.insert(i) {
+                        done.pictures += message.images.len();
+                        done.messages += 1;
+                    }
+                    done.bytes += before.saturating_sub(after);
+                }
+            }
+        }
+        if reach == carriers.len() {
+            break;
+        }
+    }
+    done
+}
+
 /// Whether a 413's pictures are enough of the body that retiring them could be what makes the
 /// retry land. A declared cap decides on its own: removing the pictures has to bring the body
 /// under it. Without one, pictures have to be a real share of what was refused (`256 KB`, or
@@ -1437,6 +1540,101 @@ mod tests {
             Some("look at the render"),
             "the ask is untouched"
         );
+    }
+
+    /// `#2687`: a body over the cap re-encodes the oldest tool-result pictures until it fits, and
+    /// the request keeps the pictures — smaller — instead of their descriptions.
+    #[test]
+    fn a_body_over_the_budget_re_encodes_the_oldest_pictures_instead_of_losing_them() {
+        let mut h = vec![Message::user("look at the render")];
+        for i in 0..6 {
+            h.push(call(&format!("c{i}")));
+            h.push(Message::tool_result_with(
+                format!("c{i}"),
+                format!("shot {i}"),
+                vec![wire_picture(&format!("v{i}.png"), 1_000_000)],
+            ));
+        }
+        let budget = 3_000_000;
+        // A stand-in helper: each step halves the data URL and reports the mime the new bytes are.
+        let shrink = |url: &str, step: usize| -> Option<(String, String)> {
+            let payload = url.split_once(',')?.1;
+            let keep = payload.len() / (1usize << (step + 1));
+            Some((
+                "image/png".to_string(),
+                format!("data:image/png;base64,{}", "A".repeat(keep)),
+            ))
+        };
+        let done = reencode_older_pictures(&mut h, budget, PICTURE_FLOOR, &shrink);
+        assert!(done.pictures > 0, "something was re-encoded: {done:?}");
+        assert!(
+            estimate_body_bytes(&h) <= budget,
+            "the request fits the budget: {} > {budget}",
+            estimate_body_bytes(&h)
+        );
+        assert_eq!(
+            h.iter().filter(|m| !m.images.is_empty()).count(),
+            6,
+            "every picture is still sent as pixels, not as a description"
+        );
+        assert!(
+            h.iter().all(|m| !m
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[v0.png (image/png)]")),
+            "nothing was demoted to its text placeholder"
+        );
+    }
+
+    /// `#2687`: a person's picture is never re-encoded, at any cap — the same rule eviction follows.
+    #[test]
+    fn a_picture_a_person_attached_is_never_re_encoded() {
+        let mut h = vec![
+            Message::user("what is this").with_image(wire_picture("poster.png", 1_000_000)),
+            call("c1"),
+            Message::tool_result_with("c1", "shot", vec![wire_picture("v1.png", 1_000_000)]),
+        ];
+        let before = h[0].images[0].url.clone();
+        let shrink = |url: &str, _step: usize| -> Option<(String, String)> {
+            Some((
+                "image/png".to_string(),
+                format!("data:image/png;base64,{}", url.len() / 2),
+            ))
+        };
+        let done = reencode_older_pictures(&mut h, 500_000, 0, &shrink);
+        assert_eq!(done.pictures, 1, "only the tool picture was touched");
+        assert_eq!(
+            h[0].images[0].url, before,
+            "the ask keeps its picture whole"
+        );
+        assert_ne!(
+            h[2].images[0].url.len(),
+            1_000_000,
+            "the tool picture shrank"
+        );
+    }
+
+    /// `#2687`: with no helper the pass does nothing at all and eviction still runs, so a host
+    /// without ImageMagick/Pillow/ffmpeg behaves exactly as it did before the issue.
+    #[test]
+    fn with_no_helper_the_re_encode_does_nothing_and_eviction_still_runs() {
+        let mut h = vec![Message::user("look")];
+        for i in 0..10 {
+            h.push(call(&format!("c{i}")));
+            h.push(Message::tool_result_with(
+                format!("c{i}"),
+                format!("shot {i}"),
+                vec![wire_picture(&format!("v{i}.png"), 1_000_000)],
+            ));
+        }
+        let before = h.clone();
+        let done = reencode_older_pictures(&mut h, 4_000_000, PICTURE_FLOOR, &|_, _| None);
+        assert_eq!(done, Reencoded::default());
+        assert_eq!(h, before, "an absent helper changes nothing");
+        // And the backstop is reachable: eviction still retires them.
+        let evicted = evict_older_pictures(&mut h, 4_000_000, PICTURE_FLOOR);
+        assert_eq!(evicted.pictures, 7, "{evicted:?}");
     }
 
     /// A picture a person attached is counted against the budget and never rewritten: the ask is

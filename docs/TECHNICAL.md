@@ -7238,7 +7238,19 @@ arrive at the same string. The wire shape is built where the wire is built.
   answered every turn, and every retry of it, with the same 413. `estimate_message_bytes` is the
   other axis, `REQUEST_BODY_BUDGET_BYTES` (24 000 000) is the rail it is measured against — on the
   assembled request, after the note, the hook's patch and the describe pass, in the turn loop — and
-  `evict_older_pictures` retires older `tool` pictures until it fits by sending them as
+  `reencode_older_pictures` is the **first** thing it tries (`#2687`): the same `tool` pictures,
+  smaller. Losing a picture's bytes is the most expensive thing this path can do — a model can
+  re-read a file, but it cannot re-see a screenshot — so each older carrier is walked down a fixed
+  table of edges (`REENCODE_EDGES`: 1536/1024/768 px, q80 for JPEG) with the body re-measured after
+  every step, the newest `PICTURE_FLOOR` sheltered while that is enough to fit and reached only
+  past every step on the older ones. A step that cannot shrink the picture is not a step; nothing
+  gained leaves it whole for the eviction below; and a host whose helper probe finds no ImageMagick,
+  Pillow or ffmpeg re-encodes nothing at all, which is exactly the behaviour before the issue.
+  `ImagePart.mime` is re-read off the bytes the helper wrote, never copied from the input, because
+  `Message::wire_content` builds the data URL's type from that field; and the result is cached by
+  the picture's content fingerprint under `<state_dir>/reencoded`, because the send path rebuilds
+  the request every turn and a picture re-encoded again on each would dissolve over a long session.
+  Only then does `evict_older_pictures` retire older `tool` pictures until it fits by sending them as
   `Message::text_with_pictures`: `[name (mime)]` and the stored description, so the model still
   knows what the picture showed. Send-path only, the rule trimming already follows. A picture a
   person attached is counted and never rewritten; the newest `PICTURE_FLOOR` (3) are sheltered

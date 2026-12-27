@@ -677,6 +677,9 @@ pub struct Agent {
     /// are sent as their description instead of their bytes (`#2530`). Defaults to
     /// [`crate::context::REQUEST_BODY_BUDGET_BYTES`]; 0 turns it off.
     body_budget: usize,
+    /// The re-encoder that shrinks an over-budget picture instead of retiring its pixels (`#2687`).
+    /// Held rather than built per turn so its helper probe and its cache are paid once.
+    reencoder: crate::attachments::Reencoder,
     /// What the endpoint said it can hold, or 0 for "it did not say". Written by whoever
     /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
     /// the rail and the readout can never disagree.
@@ -1397,6 +1400,7 @@ impl Agent {
             window_tokens: 0,
             handoff_chars: 12_000,
             body_budget: crate::context::REQUEST_BODY_BUDGET_BYTES,
+            reencoder: crate::attachments::Reencoder::new(None),
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             refused_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2639,6 +2643,14 @@ impl Agent {
     /// one so a picture that is worth a few kilobytes can prove the pass.
     pub fn with_body_budget(mut self, bytes: usize) -> Self {
         self.body_budget = bytes;
+        self
+    }
+
+    /// Where the re-encoded copies of over-budget pictures are cached (`#2687`), and which helper
+    /// does the re-encoding. `None` leaves the re-encoder to probe and to keep nothing, which is
+    /// what a hand-built agent gets.
+    pub fn with_reencoder(mut self, reencoder: crate::attachments::Reencoder) -> Self {
+        self.reencoder = reencoder;
         self
     }
 
@@ -3907,7 +3919,13 @@ impl Agent {
             indicator: cfg.memory.bank_recall_indicator,
         })
         .with_sight(cfg.vision.clone(), sight)
-        .with_tool_images(cfg.provider.tool_images);
+        .with_tool_images(cfg.provider.tool_images)
+        // `#2687`: re-encoded pictures are cached under the state directory, so a second request
+        // with the same picture does not re-encode it again — the send path rebuilds the request
+        // from the store every turn, and a picture re-encoded on every turn would dissolve.
+        .with_reencoder(crate::attachments::Reencoder::new(
+            cfg.state_dir(env).ok().map(|dir| dir.join("reencoded")),
+        ));
         // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
         // reaches every subagent and flare — and a pin bounds them the way `--route` does.
         let agent = agent.with_route_override(Arc::clone(&route_cell));
@@ -6381,6 +6399,25 @@ impl Agent {
             // refused with a 413 no retry can pass. Here the request is measured as bytes, after
             // every edit to it, and the older tool pictures go out as their description until it
             // fits. Send-path only: the store keeps every picture.
+            // `#2687`: the same ceiling, and a cheaper first attempt — the same pictures, smaller.
+            // Losing the pixels is the most expensive thing this path can do, so the re-encode runs
+            // first and eviction stays the backstop under it.
+            let reencoder = &self.reencoder;
+            let reencoded = crate::context::reencode_older_pictures(
+                &mut messages,
+                self.body_budget,
+                crate::context::PICTURE_FLOOR,
+                &|url, step| reencoder.shrink(url, step),
+            );
+            if reencoded.pictures > 0 {
+                tracing::info!(
+                    session = %session_id,
+                    turn = turn + 1,
+                    pictures = reencoded.pictures,
+                    bytes = reencoded.bytes,
+                    "older pictures re-encoded smaller to fit the request body budget"
+                );
+            }
             let evicted = crate::context::evict_older_pictures(
                 &mut messages,
                 self.body_budget,
@@ -6547,6 +6584,25 @@ impl Agent {
                             Some(cap) => (cap * 7 / 10).max(non_picture),
                             None => non_picture.max(1),
                         };
+                        // `#2687`: the cheapest way to get under the cap is the same pictures
+                        // smaller, so the re-encode is tried before the pixels are given up.
+                        let reencoder = &self.reencoder;
+                        let reencoded = crate::context::reencode_older_pictures(
+                            &mut messages,
+                            budget,
+                            0,
+                            &|url, step| reencoder.shrink(url, step),
+                        );
+                        if reencoded.pictures > 0 {
+                            tracing::info!(
+                                session = %session_id,
+                                turn = turn + 1,
+                                pictures = reencoded.pictures,
+                                bytes = reencoded.bytes,
+                                "a 413 re-encoded older pictures and the turn is sent again"
+                            );
+                            continue;
+                        }
                         let evicted =
                             crate::context::evict_older_pictures(&mut messages, budget, 0);
                         if evicted.pictures > 0 {
@@ -18272,6 +18328,119 @@ memory = {memory:?}
         );
         let text = tool.content.as_deref().unwrap_or_default();
         assert!(text.contains("[shot.png (image/png)]"), "{text}");
+    }
+
+    /// `#2687`: the request over the body budget keeps its pictures — re-encoded smaller — rather
+    /// than losing them to their descriptions. Asserted on the body the provider was sent, so a
+    /// turn that evicted instead is red.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_over_the_body_budget_re_encodes_the_picture_instead_of_evicting_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        // A stand-in `magick`: writes one fixed small PNG whatever it is handed, so the re-encode
+        // is real work on real bytes with no ImageMagick on the box the test runs on.
+        let small = crate::attachments::tests::png(8, 8, [10, 20, 30]);
+        let source = dir.path().join("small.png");
+        std::fs::write(&source, &small).unwrap();
+        let script = dir.path().join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ninstall -m 0644 '{}' \"$last\"\n",
+                source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A picture with real PNG bytes behind it: `#2687` decodes the data URL to re-encode it, so
+        // a base64 string that is not a picture would fall back to eviction and prove nothing.
+        struct PngShot;
+        #[async_trait]
+        impl crate::tools::Tool for PngShot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "take a picture"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<crate::tools::ToolOutput, crate::tools::ToolError>
+            {
+                let big = crate::attachments::tests::png(300, 300, [200, 30, 40]);
+                Ok(crate::tools::ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        crate::message::data_url("image/png", &big),
+                    )],
+                })
+            }
+        }
+
+        let cfg = ToolsConfig::default();
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(PngShot), Policy::Allow);
+
+        let provider = Scripted::seeing(vec![
+            tool_call("c1", "shot", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_body_budget(200_000)
+        .with_reencoder(
+            crate::attachments::Reencoder::new(Some(home.join("reencoded")))
+                .with_helper(Some(crate::attachments::Helper::Magick(script))),
+        );
+
+        let run = a
+            .run(None, "take a picture", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        let tool = seen[1]
+            .iter()
+            .find(|m| m.role == crate::message::Role::Tool)
+            .expect("the tool result is in the request");
+        assert!(
+            !tool.images.is_empty(),
+            "the picture is still sent as pixels, re-encoded smaller: {:?}",
+            tool.content
+        );
+        assert!(
+            tool.images[0].url.len() < 100_000,
+            "the re-encoded picture is smaller: {} bytes",
+            tool.images[0].url.len()
+        );
+        assert_eq!(
+            tool.images[0].mime, "image/png",
+            "the mime follows the bytes the helper wrote"
+        );
     }
 
     /// `#2530`: the endpoint answers 413 for the body, the retry sends the picture as its

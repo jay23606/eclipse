@@ -6015,8 +6015,12 @@ The window is not the only ceiling a request has to fit. A provider also caps th
 request, and a picture is 900 estimated tokens against about a megabyte of body, so a long session
 of screenshots can sit at a fifth of the window and still be too large for the endpoint — which
 answers HTTP 413, and used to answer it on `Continue` too. Past a 24 MB estimated body the older
-tool pictures go out as their description instead of their bytes — their name, media type and what
-a seeing model said about them — oldest first, the newest three staying whole; a picture you
+tool pictures are first **re-encoded smaller** (`#2687`): the same pictures, at a lower quality and
+size (1536/1024/768 px, JPEG at q80), so the model still sees them instead of reading a description
+of what it can no longer see. Re-encoding needs ImageMagick, Pillow or ffmpeg on the machine; with
+none of the three it is skipped silently and the next paragraph is what happens. What is left over
+the cap then goes out as its description instead of its bytes — name, media type and what a seeing
+model said about it — oldest first, the newest three staying whole; a picture you
 attached yourself is never rewritten, and the transcript keeps every picture. A 413 that arrives
 anyway costs one retry with the older pictures retired, planned against 70 % of the cap when the
 answer named one, and the refusal names the size that was sent, the cap and what was done about it.
