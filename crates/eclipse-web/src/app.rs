@@ -2428,6 +2428,81 @@ fn palette_css() -> String {
     )
 }
 
+fn format_model_text(name: Option<&str>, route: Option<&str>) -> String {
+    let base = name.filter(|s| !s.is_empty()).unwrap_or("(not configured)");
+    match route.filter(|r| !r.is_empty() && *r != eclipse_core::config::DEFAULT_ROUTE) {
+        Some(r) => format!("{base} · {r}"),
+        None => base.to_string(),
+    }
+}
+
+fn ssr_session_model_tag(
+    pin: Option<&eclipse_core::session::SessionPin>,
+    served: Option<&eclipse_core::session::TurnRoute>,
+    agent: Option<&Agent>,
+) -> (&'static str, String, String) {
+    if let Some(t) = served {
+        let hopped = t.served_by != "primary";
+        let answered_route = if hopped {
+            t.served_by.as_str()
+        } else {
+            t.route.as_str()
+        };
+        let answered_model = if hopped {
+            agent
+                .and_then(|a| a.route_model(&t.served_by))
+                .unwrap_or_else(|| t.served_by.clone())
+        } else {
+            t.model.clone()
+        };
+        let served_model = format_model_text(Some(&answered_model), Some(answered_route));
+        let served_label = match t.effort.as_deref().filter(|e| !e.is_empty()) {
+            Some(e) => format!("{served_model} · {e}"),
+            None => served_model.clone(),
+        };
+        let pending = pin.filter(|p| !p.is_empty()).and_then(|p| {
+            let pr = p.route.as_deref();
+            let pm = p.model.as_deref().or(pr);
+            let pt = format_model_text(pm, pr);
+            (pt != served_model).then_some(pt)
+        });
+        if hopped {
+            return (
+                "pinmodel hopped",
+                served_label.clone(),
+                format!("last turn was answered by {served_label} after a fallback hop"),
+            );
+        }
+        if let Some(next) = pending {
+            return (
+                "pinmodel",
+                format!("{served_label} \u{2192} {next}"),
+                format!("last turn ran on {served_label}; next turn pinned to {next}"),
+            );
+        }
+        return (
+            "pinmodel",
+            served_label.clone(),
+            format!("last turn ran on {served_label}"),
+        );
+    }
+    if let Some(p) = pin.filter(|p| !p.is_empty()) {
+        let pr = p.route.as_deref();
+        let pm = p.model.as_deref().or(pr);
+        let pt = format_model_text(pm, pr);
+        return (
+            "pinmodel",
+            format!("next: {pt}"),
+            format!("pinned to {pt} \u{2014} no recorded turn yet"),
+        );
+    }
+    (
+        "pinmodel",
+        "no runs".to_string(),
+        "no recorded turn yet".to_string(),
+    )
+}
+
 async fn index(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -2443,14 +2518,26 @@ async fn index(
     // filter asks the server for the rest (`#240`).
     // A store that cannot be read is that sentence on the page (`#775`): `unwrap_or_default()`
     // turned a locked or corrupt store into "no sessions", which reads as "everything is gone".
-    let (listed, store_error) = match blocking(move || store.list_all()).await {
-        Some(Ok(list)) => (list, None),
+    let agent = st.agent();
+    let (listed, pins, served_map, store_error) = match blocking(move || {
+        let list = store.list_all()?;
+        let pins = store.all_session_pins().unwrap_or_default();
+        let served = store.last_turn_routes().unwrap_or_default();
+        Ok::<_, eclipse_core::Error>((list, pins, served))
+    })
+    .await
+    {
+        Some(Ok((list, pins, served))) => (list, pins, served, None),
         Some(Err(e)) => (
             Vec::new(),
+            Default::default(),
+            Default::default(),
             Some(format!("the session store could not be read: {e}")),
         ),
         None => (
             Vec::new(),
+            Default::default(),
+            Default::default(),
             Some("the session store could not be read: the blocking pool is gone".to_string()),
         ),
     };
@@ -2468,8 +2555,13 @@ async fn index(
                 .and_then(|c| serde_json::to_string(c).ok())
                 .map(|json| escape_html(&json))
                 .unwrap_or_default();
+            let (tag_cls, tag_text, tag_title) = ssr_session_model_tag(
+                pins.get(&s.id),
+                served_map.get(&s.id),
+                agent.as_deref(),
+            );
             format!(
-                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\" data-cost=\"{}\"><div class=\"name\" title=\"{}{}\">{}{}</div></li>",
+                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\" data-cost=\"{}\"><div class=\"name\" title=\"{}{}\">{}{}</div><span class=\"{}\" title=\"{}\">{}</span></li>",
                 escape_html(&s.id),
                 s.updated_ms,
                 if s.pinned { "1" } else { "0" },
@@ -2480,7 +2572,10 @@ async fn index(
                 if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label()),
                 if s.pinned { "\u{2605} " } else { "" },
-                escape_html(&s.tagged_label())
+                escape_html(&s.tagged_label()),
+                tag_cls,
+                escape_html(&tag_title),
+                escape_html(&tag_text),
             )
         })
         .collect::<String>();
@@ -2489,7 +2584,6 @@ async fn index(
         .as_deref()
         .or(config_error.as_deref())
         .unwrap_or("");
-    let agent = st.agent();
     let bots = st.bots();
     // `#340`: read per page, not cached at startup — the word on the row must be the mode in
     // force now, and a config edit is exactly the kind of thing a reload is for.
@@ -2520,8 +2614,7 @@ async fn index(
         .map(str::to_string);
     let (effort, effort_detail, effort_session) = match agent.as_deref() {
         Some(agent) => {
-            let (route, model) = agent.session_target(boot_session.as_deref());
-            let report = agent.reasoning_report_for_target(route.as_deref(), model.as_deref());
+            let report = agent.reasoning_report_for_session(boot_session.as_deref());
             let sentence = report.sentence();
             (report.label, sentence, report.session)
         }
@@ -2938,6 +3031,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                 list,
                 store.all_session_pins().unwrap_or_default(),
                 store.last_turn_routes().unwrap_or_default(),
+                store.all_session_efforts().unwrap_or_default(),
             )
         })
     })
@@ -2950,20 +3044,19 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok((list, pins, served)) => Json(
+        Ok((list, pins, served, efforts)) => Json(
             list.into_iter()
                 .map(|s| {
                     // `#2426`: `None` here means the session answers on the lane default — the
                     // distinction the issue asks the read-outs to draw, drawn in the data the
                     // sidebar already fetches.
                     let pin = pins.get(&s.id);
-                    // `#2513`: what this row's next turn will ask for — its pin, else the lane's
-                    // pick, else the chain head — resolved here by the agent's own rule so the
-                    // stats pill never has to guess it from the configured routes list (a
-                    // lane-level pick answers on its route while the chain still names the file's
-                    // model). `null` when no agent is configured.
+                    let last_turn = served.get(&s.id);
+                    let effort_row = efforts.get(&s.id);
+                    // `#2513`, `#2697`: what this row's next turn will ask for — its pin, else
+                    // its newest recorded turn, else the lane's pick, else the chain head.
                     let target = agent.as_ref().map(|a| {
-                        let (route, model) = a.target_for_pin(pin);
+                        let (route, model) = a.resolve_session_target(pin, last_turn, effort_row);
                         json!({ "route": route, "model": model })
                     });
                     json!({
@@ -2982,12 +3075,9 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                             "route": p.route, "model": p.model, "at_ms": p.at_ms,
                         })),
                         "target": target,
-                        // `#2425`: what served the newest turn, when it is not the target: the route
-                        // in force, the model asked for, `served_by` (`primary` or the fallback route
-                        // that answered) and — for a hop — the name of the model on that route, so
-                        // the pill can print the model that earned the tokens. `null` for a session
-                        // with no recorded turn.
-                        "served": served.get(&s.id).map(|t| {
+                        // `#2425`, `#2697`: what served the newest turn, including the effort that
+                        // actually went out on the wire. `null` for a session with no recorded turn.
+                        "served": last_turn.map(|t| {
                             let hopped = t.served_by != "primary";
                             let answered = if hopped { t.served_by.as_str() } else { t.route.as_str() };
                             let model = if hopped {
@@ -3001,6 +3091,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                             json!({
                                 "turn": t.turn, "at_ms": t.at_ms, "hopped": hopped,
                                 "route": answered, "model": model,
+                                "effort": t.effort,
                                 "target_route": t.route, "target_model": t.model,
                                 "served_by": t.served_by,
                             })
@@ -4456,7 +4547,7 @@ fn reasoning_json(agent: &Agent, session: Option<&str>) -> serde_json::Value {
     // head), not the lane's route in force — a session pinned to `ollama-cloud` reads that route's
     // configured effort, its own profile and its own dial.
     let (route, model) = agent.session_target(session);
-    let report = agent.reasoning_report_for_target(route.as_deref(), model.as_deref());
+    let report = agent.reasoning_report_for_session(session);
     let control = agent.reasoning_control_for_target(route.as_deref(), model.as_deref());
     let dial = agent.reasoning_dial_for_target(route.as_deref());
     let (levels, described, note): (Vec<String>, serde_json::Value, String) = match &control {
@@ -4607,7 +4698,7 @@ async fn choose_reasoning(
 /// Turn the dial — the body of `POST /api/reasoning`, and what `/reasoning <level>` in the composer
 /// runs (`#254`, `#275`). `None` is `clear_session`: "back to the file".
 ///
-/// This front's agent; the lane resolves its own and calls [`apply_reasoning_on`] (`#1525`).
+/// This front's agent; the lane resolves its own and calls [`apply_reasoning_on_target`] (`#1525`).
 pub(crate) async fn apply_reasoning(
     st: &AppState,
     level: Option<String>,
@@ -4617,14 +4708,6 @@ pub(crate) async fn apply_reasoning(
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
     };
     apply_reasoning_on_target(&agent, session, level)
-}
-
-/// Turn `agent`'s dial, whichever front handed it over (`#1525`).
-pub(crate) fn apply_reasoning_on(
-    agent: &Agent,
-    level: Option<String>,
-) -> Result<serde_json::Value, (StatusCode, String)> {
-    apply_reasoning_on_target(agent, None, level)
 }
 
 /// Turn the dial of a session's target route (`#2517`), validating against that route's control
@@ -4697,9 +4780,25 @@ pub(crate) fn apply_reasoning_on_target(
                     ));
                 }
             }
-            dial.set_session(Some(level));
+            if let Some(id) = session {
+                agent
+                    .store()
+                    .save_session_effort(id, Some(&level))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            } else {
+                dial.set_session(Some(level));
+            }
         }
-        None => dial.clear_session(),
+        None => {
+            if let Some(id) = session {
+                agent
+                    .store()
+                    .save_session_effort(id, None)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            } else {
+                dial.clear_session();
+            }
+        }
     }
     Ok(reasoning_json(agent, session))
 }
@@ -14824,9 +14923,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the four facts a row draws plus the target and any hop the pill paints (#2513, #2425)"
+            "the signature is the facts a row draws: title, pin, target, and the model+effort the last turn used, plus any hop (#2513, #2425, #2697)"
         );
         let compare = body
             .lines()
@@ -20483,6 +20582,319 @@ mod tests {
         assert_eq!(pinned_after["effort"], json!("medium"));
     }
 
+    /// `#2697`: every session row names the model and effort its newest `turn_routes` row used,
+    /// opening a session restores that model/effort into `target`, `/api/models?session=` and
+    /// `/api/reasoning?session=` agree, and pins that disagree or have not run yet stay distinct.
+    #[tokio::test]
+    async fn every_session_row_names_last_run_model_and_effort_and_pickers_agree() {
+        use eclipse_core::config::{ChainSource, ProviderConfig};
+        use eclipse_core::reasoning::Dial;
+        use eclipse_core::runtime::AgentRoute;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = serve_models(&[("main-model", None)]).await;
+        let cloud = serve_models(&[("deepseek-v4.1-flash:1214", None)]).await;
+        let route = |name: &str, base: &str, model: &str, effort: &str| {
+            let cfg = ProviderConfig {
+                base_url: base.to_string(),
+                model: model.to_string(),
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            };
+            AgentRoute {
+                name: name.into(),
+                label: name.into(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let ran_no_pin = "1796939987426-1000001-1";
+        let pinned_disagrees = "1796939987426-1000002-2";
+        let pinned_never_ran = "1796939987426-1000003-3";
+        let fresh = "1796939987426-1000004-4";
+        for id in [ran_no_pin, pinned_disagrees, pinned_never_ran, fresh] {
+            store.append(id, &Message::user("hi")).unwrap();
+        }
+        store
+            .record_turn_route(
+                ran_no_pin,
+                &eclipse_core::session::TurnRoute {
+                    turn: 1,
+                    at_ms: 100,
+                    route: "ollama-cloud".into(),
+                    model: "deepseek-v4.1-flash:1214".into(),
+                    served_by: "primary".into(),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_route(
+                pinned_disagrees,
+                &eclipse_core::session::TurnRoute {
+                    turn: 1,
+                    at_ms: 100,
+                    route: "default".into(),
+                    model: "main-model".into(),
+                    served_by: "primary".into(),
+                    effort: Some("low".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .save_session_pin(
+                pinned_disagrees,
+                &eclipse_core::session::SessionPin {
+                    route: Some("ollama-cloud".into()),
+                    model: Some("deepseek-v4.1-flash:1214".into()),
+                    at_ms: 200,
+                },
+            )
+            .unwrap();
+        store
+            .save_session_pin(
+                pinned_never_ran,
+                &eclipse_core::session::SessionPin {
+                    route: Some("ollama-cloud".into()),
+                    model: Some("deepseek-v4.1-flash:1214".into()),
+                    at_ms: 200,
+                },
+            )
+            .unwrap();
+
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(ProviderConfig {
+                base_url: main.clone(),
+                model: "main-model".into(),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            })
+            .with_routes(
+                vec![
+                    route("default", &main, "main-model", "low"),
+                    route("ollama-cloud", &cloud, "deepseek-v4.1-flash:1214", "high"),
+                ],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![
+                Arc::new(Dial::new(Some("low".into()))),
+                Arc::new(Dial::new(Some("high".into()))),
+            ]),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "main-model", None)));
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|r| r["id"] == id)
+                .unwrap_or_else(|| panic!("missing row {id}"))
+        };
+
+        assert_eq!(
+            row(ran_no_pin)["served"]["model"],
+            "deepseek-v4.1-flash:1214"
+        );
+        assert_eq!(row(ran_no_pin)["served"]["route"], "ollama-cloud");
+        assert_eq!(row(ran_no_pin)["served"]["effort"], "high");
+        assert_eq!(
+            row(ran_no_pin)["target"],
+            json!({ "route": "ollama-cloud", "model": "deepseek-v4.1-flash:1214" })
+        );
+        assert_eq!(row(pinned_disagrees)["served"]["model"], "main-model");
+        assert_eq!(row(pinned_disagrees)["served"]["effort"], "low");
+        assert_eq!(
+            row(pinned_disagrees)["target"],
+            json!({ "route": "ollama-cloud", "model": "deepseek-v4.1-flash:1214" })
+        );
+        assert!(row(pinned_never_ran)["served"].is_null());
+        assert!(!row(pinned_never_ran)["pin"].is_null());
+        assert!(row(fresh)["served"].is_null());
+        assert!(row(fresh)["pin"].is_null());
+
+        let models = json_body(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/models?session={ran_no_pin}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(models["model"], "deepseek-v4.1-flash:1214");
+        assert_eq!(models["route"], "ollama-cloud");
+
+        let reasoning = json_body(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/reasoning?session={ran_no_pin}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reasoning["effort"], "high");
+
+        let html = text(
+            app.oneshot(get_req(
+                &format!("/?session={ran_no_pin}"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(html.contains("data-label=\"high\"") && html.contains(">effort high</button>"));
+        assert!(html.contains("deepseek-v4.1-flash:1214 · ollama-cloud · high"));
+        assert!(html.contains("main-model · low → deepseek-v4.1-flash:1214 · ollama-cloud"));
+        assert!(html.contains("next: deepseek-v4.1-flash:1214 · ollama-cloud"));
+        assert!(html.contains(">no runs<"));
+    }
+
+    /// `#2697`: per-session effort overrides in `POST /api/reasoning` do not bleed into other
+    /// sessions on the same route and survive a gateway restart.
+    #[tokio::test]
+    async fn per_session_effort_is_isolated_and_survives_restart_in_web() {
+        use eclipse_core::config::{ChainSource, ProviderConfig};
+        use eclipse_core::reasoning::Dial;
+        use eclipse_core::runtime::AgentRoute;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let s1 = "1796939987426-2000001-1";
+        let s2 = "1796939987426-2000002-2";
+        store.append(s1, &Message::user("one")).unwrap();
+        store.append(s2, &Message::user("two")).unwrap();
+        store
+            .record_turn_route(
+                s1,
+                &eclipse_core::session::TurnRoute {
+                    turn: 1,
+                    at_ms: 100,
+                    route: "default".into(),
+                    model: "main-model".into(),
+                    served_by: "primary".into(),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let make_app = |store: SessionStore| {
+            let cfg = ProviderConfig {
+                base_url: "http://127.0.0.1:1/main".into(),
+                model: "main-model".into(),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            };
+            let agent = Arc::new(
+                Agent::new(
+                    Arc::new(Canned),
+                    Arc::new(ToolRegistry::default()),
+                    store.clone(),
+                    "sys".into(),
+                    3,
+                )
+                .with_provider_config(cfg.clone())
+                .with_routes(
+                    vec![AgentRoute {
+                        name: "default".into(),
+                        label: "default".into(),
+                        config: cfg,
+                        provider: Arc::new(Canned),
+                    }],
+                    ChainSource::Fallback,
+                )
+                .with_route_dials(vec![Arc::new(Dial::new(Some("low".into())))]),
+            );
+            router(Arc::new(authed(Some(agent), store, "main-model", None)))
+        };
+
+        let app1 = make_app(store.clone());
+        let r1 = json_body(
+            app1.clone()
+                .oneshot(reasoning_req(json!({ "session": s1, "level": "high" })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r1["effort"], "high");
+
+        // Second session on the exact same route stays at the route's file default (`low`).
+        let r2 = json_body(
+            app1.oneshot(get_req(
+                &format!("/api/reasoning?session={s2}"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(r2["effort"], "low");
+
+        // Restart: fresh Agent & router on the same SessionStore still reads `high` for s1.
+        let app2 = make_app(SessionStore::new(dir.path().join("sessions")));
+        let r1_after = json_body(
+            app2.clone()
+                .oneshot(get_req(
+                    &format!("/api/reasoning?session={s1}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r1_after["effort"], "high");
+
+        // Explicit reset back to file default (`level: null`) stays at `low` even though
+        // `turn_routes` had `high`.
+        let reset = json_body(
+            app2.clone()
+                .oneshot(reasoning_req(json!({ "session": s1, "level": null })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reset["effort"], "low");
+        assert_eq!(reset["effort_session"], false);
+    }
+
+    /// `#2697`: the sidebar row always draws `.pinmodel` on its own line under `.name` so neither
+    /// title nor model squeezes the other, and `sessionRow` formats `served`, `pin` and `no runs`.
+    #[test]
+    fn sidebar_row_draws_served_model_and_effort_for_every_session() {
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(row_fn.contains("s.served.effort"), "{row_fn}");
+        assert!(row_fn.contains("'next: ' + pinnedText"), "{row_fn}");
+        assert!(row_fn.contains("'no runs'"), "{row_fn}");
+        assert!(
+            row_fn.contains("li.append(name, pinTag, dots, menu)"),
+            "{row_fn}"
+        );
+        assert!(INDEX_HTML.contains("#sessions .pinmodel { grid-column:1; grid-row:2;"));
+        let sig = function_body(INDEX_HTML, "listSignature").expect("listSignature");
+        assert!(
+            sig.contains("s.served.effort") && sig.contains("s.pin.model"),
+            "{sig}"
+        );
+    }
+
     /// The verbs that change something go through the same function their route does — one
     /// implementation, so a line in the composer and a click in a panel cannot disagree.
     #[tokio::test]
@@ -21585,7 +21997,7 @@ mod tests {
             "a closed card still repaints the dot"
         );
         assert!(
-            INDEX_HTML.contains("if (Date.now() < effortHeldUntil) return;"),
+            INDEX_HTML.contains("if (!force && Date.now() < effortHeldUntil) return;"),
             "a fresh pick is not painted over by the clock"
         );
     }
@@ -21846,9 +22258,14 @@ mod tests {
             INDEX_HTML.contains("li.dataset.pin = pinned"),
             "a pinned session says what it pinned"
         );
+        // `#2697`: the row names what the last turn ran on; a pin that has not run yet says so.
         assert!(
-            INDEX_HTML.contains("this session answers on "),
+            INDEX_HTML.contains("last turn ran on "),
             "and says it in the row's own words"
+        );
+        assert!(
+            INDEX_HTML.contains("no recorded turn yet"),
+            "a session with no run names no model rather than a wrong one"
         );
         assert!(
             INDEX_HTML.contains("'/api/model'"),

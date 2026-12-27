@@ -1781,6 +1781,103 @@ impl Agent {
         crate::reasoning::report_for(&dial, control.as_ref(), Some(cfg.base_url.as_str()))
     }
 
+    /// `#2697`: the reasoning report for a specific session, honouring `session_effort` and
+    /// restoring from the newest `turn_routes` row when no explicit override or reset is in force.
+    pub fn reasoning_report_for_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> crate::reasoning::InForce {
+        let (route, model) = self.session_target(session_id);
+        let scope = self.session_effort_scope(session_id, route.as_deref(), model.as_deref());
+        let Some((cfg, dial, model)) = self.target_route(route.as_deref(), model.as_deref()) else {
+            return match scope {
+                Some(s) => crate::reasoning::report_with_scope(
+                    &self.reasoning(),
+                    Some(&s),
+                    self.reasoning_control().as_ref(),
+                    None,
+                ),
+                None => self.reasoning_report(),
+            };
+        };
+        let control = self.control_for_route(&cfg, &model);
+        crate::reasoning::report_with_scope(
+            &dial,
+            scope.as_ref(),
+            control.as_ref(),
+            Some(cfg.base_url.as_str()),
+        )
+    }
+
+    /// Resolve the per-session effort scope from `session_effort` and `turn_routes` (`#2697`).
+    pub fn session_effort_scope(
+        &self,
+        session_id: Option<&str>,
+        target_route: Option<&str>,
+        target_model: Option<&str>,
+    ) -> Option<crate::reasoning::EffortScope> {
+        let id = session_id?;
+        let effort_row = self.store.session_effort(id).ok().flatten();
+        let last_turn = self.store.last_turn_route(id).ok().flatten();
+        if let Some(row) = &effort_row {
+            if let Some(e_at) = row.effort_at_ms {
+                if let Some(level) = &row.effort {
+                    let level = if crate::reasoning::is_omit(level) {
+                        None
+                    } else {
+                        Some(level.clone())
+                    };
+                    return Some(crate::reasoning::EffortScope::Override(level));
+                }
+                if last_turn.as_ref().is_none_or(|t| t.at_ms <= e_at) {
+                    return Some(crate::reasoning::EffortScope::FileDefault);
+                }
+            }
+        }
+        let t = last_turn?;
+        let e = t.effort.as_deref()?;
+        if let Some(pin) = self.session_pin(id) {
+            if pin.at_ms > t.at_ms {
+                let turn_target = self
+                    .pin_from_turn(&t)
+                    .map(|p| self.target_for_pin(Some(&p)));
+                if let Some((t_route, t_model)) = turn_target {
+                    if target_route != t_route.as_deref() || target_model != t_model.as_deref() {
+                        return Some(crate::reasoning::EffortScope::FileDefault);
+                    }
+                }
+            }
+        }
+        let base_label = match self.target_route(target_route, target_model) {
+            Some((cfg, dial, model)) => {
+                let control = self.control_for_route(&cfg, &model);
+                crate::reasoning::report_with_scope(
+                    &dial,
+                    Some(&crate::reasoning::EffortScope::FileDefault),
+                    control.as_ref(),
+                    Some(cfg.base_url.as_str()),
+                )
+                .label
+            }
+            None => {
+                crate::reasoning::report_with_scope(
+                    &self.reasoning(),
+                    Some(&crate::reasoning::EffortScope::FileDefault),
+                    self.reasoning_control().as_ref(),
+                    None,
+                )
+                .label
+            }
+        };
+        if e == base_label {
+            Some(crate::reasoning::EffortScope::FileDefault)
+        } else if e == crate::reasoning::NOT_SENT {
+            Some(crate::reasoning::EffortScope::Override(None))
+        } else {
+            Some(crate::reasoning::EffortScope::Override(Some(e.to_string())))
+        }
+    }
+
     /// `#2517`: the reasoning control the target's model resolves to, as data.
     pub fn reasoning_control_for_target(
         &self,
@@ -3367,6 +3464,15 @@ impl Agent {
     /// Drop this session's pin, so the next turn answers on the configured default (`#2426`).
     pub fn unpin_session(&self, session_id: &str) -> Result<()> {
         self.store.clear_session_pin(session_id)?;
+        if self
+            .store
+            .last_turn_route(session_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = self.store.mark_session_model_cleared(session_id);
+        }
         tracing::info!(
             session = %session_id,
             "session pin cleared: this session answers on the lane default again"
@@ -3374,26 +3480,48 @@ impl Agent {
         Ok(())
     }
 
-    /// `#2513`: the route and model the next turn of a session will ask for, resolved outside a
-    /// run — the session's pin first, then the lane's pick, then the chain head.
-    ///
-    /// One resolver for the dashboard's stats pill, its provider step and its model list. Each
-    /// of them read the configuration's chain before, so a lane-level pick (a pick made with no
-    /// session beside it, or in a terminal) was answered on the picked route while every read-out
-    /// still named the configured model — and a pinned session's provider step named the lane's
-    /// route instead of its own. The order is a run's own (`route_pick`, `model_pick`): a pin with
-    /// a route and no model takes that route's configured model, never the lane's model pick, and
-    /// a pin whose route this agent no longer has is ignored the way `resolved_pin` drops it at
-    /// the next turn.
+    fn is_known_route(&self, name: &str) -> bool {
+        self.routes.iter().any(|r| r.name == name)
+            || self.off_chain.iter().any(|r| r.name == name)
+            || (self.routes.is_empty()
+                && self.provider_cfg.is_some()
+                && name == crate::config::DEFAULT_ROUTE)
+    }
+
+    /// Reconstruct a [`SessionPin`] representing the route and model that answered `t` (`#2697`).
+    fn pin_from_turn(&self, t: &crate::session::TurnRoute) -> Option<crate::session::SessionPin> {
+        let answered_route = if t.served_by != "primary" {
+            t.served_by.as_str()
+        } else {
+            t.route.as_str()
+        };
+        if !self.is_known_route(answered_route) {
+            return None;
+        }
+        let answered_model = if t.served_by != "primary" {
+            self.route_model(answered_route)
+                .unwrap_or_else(|| t.model.clone())
+        } else {
+            t.model.clone()
+        };
+        let route_default = self.route_model(answered_route);
+        let model =
+            (route_default.as_deref() != Some(answered_model.as_str())).then_some(answered_model);
+        Some(crate::session::SessionPin {
+            route: Some(answered_route.to_string()),
+            model,
+            at_ms: t.at_ms,
+        })
+    }
+
+    /// `#2513`, `#2697`: the route and model the next turn of a session will ask for, resolved
+    /// outside a run — `session_pins` > newest `turn_routes` row (unless explicitly cleared) >
+    /// lane pick > chain head.
     pub fn target_for_pin(
         &self,
         pin: Option<&crate::session::SessionPin>,
     ) -> (Option<String>, Option<String>) {
-        let known = |name: &str| {
-            self.routes.iter().any(|r| r.name == name)
-                || self.off_chain.iter().any(|r| r.name == name)
-        };
-        let pin = pin.filter(|p| p.route.as_deref().is_none_or(known));
+        let pin = pin.filter(|p| p.route.as_deref().is_none_or(|r| self.is_known_route(r)));
         let route = pin
             .and_then(|p| p.route.clone())
             .or_else(|| self.pinned_route())
@@ -3409,10 +3537,41 @@ impl Agent {
         (route, model)
     }
 
-    /// [`target_for_pin`](Self::target_for_pin) for a session id, read from the store's pin row.
+    /// Resolve a session's target from preloaded store rows (`#2697`).
+    pub fn resolve_session_target(
+        &self,
+        pin: Option<&crate::session::SessionPin>,
+        last_turn: Option<&crate::session::TurnRoute>,
+        effort_row: Option<&crate::session::SessionEffort>,
+    ) -> (Option<String>, Option<String>) {
+        let valid_pin = pin
+            .filter(|p| !p.is_empty() && p.route.as_deref().is_none_or(|r| self.is_known_route(r)));
+        if valid_pin.is_some() {
+            return self.target_for_pin(valid_pin);
+        }
+        if let Some(t) = last_turn {
+            let cleared = effort_row
+                .and_then(|e| e.model_cleared_at_ms)
+                .is_some_and(|c| t.at_ms <= c);
+            if !cleared {
+                if let Some(restored) = self.pin_from_turn(t) {
+                    return self.target_for_pin(Some(&restored));
+                }
+            }
+        }
+        self.target_for_pin(None)
+    }
+
+    /// [`resolve_session_target`](Self::resolve_session_target) for a session id, read from the
+    /// store's `session_pins`, `turn_routes`, and `session_effort` rows (`#2697`).
     pub fn session_target(&self, session_id: Option<&str>) -> (Option<String>, Option<String>) {
-        let pin = session_id.and_then(|id| self.session_pin(id));
-        self.target_for_pin(pin.as_ref())
+        let Some(id) = session_id else {
+            return self.target_for_pin(None);
+        };
+        let pin = self.session_pin(id);
+        let last_turn = self.store.last_turn_route(id).ok().flatten();
+        let effort_row = self.store.session_effort(id).ok().flatten();
+        self.resolve_session_target(pin.as_ref(), last_turn.as_ref(), effort_row.as_ref())
     }
 
     /// The model a route this agent offers is configured with — the dashboard's read of which
@@ -4152,13 +4311,24 @@ impl Agent {
         })
     }
 
-    /// The reasoning dial of the route the next run will start from.
-    ///
-    /// `#830`: not one dial for the process. A route that declares `reasoning_effort = "off"` sends
-    /// `off`, so a report, a `/model` probe and a rebuilt provider all have to read the dial that
-    /// belongs to the route in question — the selected one, falling back to the agent's own when a
-    /// chain is not in use.
+    /// The reasoning dial of the route the next run will start from (or the hopped route inside
+    /// a run, `#2615`).
     pub fn reasoning(&self) -> crate::reasoning::Shared {
+        if let Some(router) = Self::run_router() {
+            let current = router.current().to_string();
+            if !current.is_empty() && current != self.route_label() {
+                if let Some(index) = self.routes.iter().position(|r| r.name == current) {
+                    if let Some(dial) = self.route_dials.get(index) {
+                        return std::sync::Arc::clone(dial);
+                    }
+                }
+                if let Some(index) = self.off_chain.iter().position(|r| r.name == current) {
+                    if let Some(dial) = self.off_chain_dials.get(index) {
+                        return std::sync::Arc::clone(dial);
+                    }
+                }
+            }
+        }
         match self.chosen() {
             Chosen::Chain(index) => self
                 .route_dials
@@ -4174,6 +4344,39 @@ impl Agent {
                 .and_then(|index| self.off_chain_dials.get(index).cloned())
                 .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning)),
         }
+    }
+
+    fn route_dial_and_cfg(
+        &self,
+        route_name: &str,
+    ) -> (
+        crate::reasoning::Shared,
+        Option<crate::config::ProviderConfig>,
+    ) {
+        if let Some(index) = self.routes.iter().position(|r| r.name == route_name) {
+            let dial = self
+                .route_dials
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning));
+            return (dial, Some(self.routes[index].config.clone()));
+        }
+        if let Some(index) = self.off_chain.iter().position(|r| r.name == route_name) {
+            let dial = self
+                .off_chain_dials
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning));
+            return (dial, Some(self.off_chain[index].config.clone()));
+        }
+        (self.reasoning(), self.active_route_cfg())
+    }
+
+    fn sent_effort_for(&self, route_name: &str, model: &str) -> String {
+        let (dial, cfg) = self.route_dial_and_cfg(route_name);
+        let control = cfg.as_ref().and_then(|c| self.control_for_route(c, model));
+        let base_url = cfg.as_ref().map(|c| c.base_url.as_str());
+        crate::reasoning::sent_effort_label(control.as_ref(), dial.effort().as_deref(), base_url)
     }
 
     /// What a level becomes on the route the next request will use, in words.
@@ -5649,18 +5852,40 @@ Rules, and an answer that breaks them is thrown away whole:
         // included: `task_local!` is inherited down a task tree, so a `delegate` child awaited
         // inside a pinned parent would otherwise read the parent's pin and report the parent's
         // model for a child that ran on its own.
-        let pin = self.resolved_pin(&session_id, on_event);
+        let pin = self.resolved_pin(&session_id, on_event).or_else(|| {
+            let last_turn = self.store.last_turn_route(&session_id).ok().flatten()?;
+            let cleared = self
+                .store
+                .session_effort(&session_id)
+                .ok()
+                .flatten()
+                .and_then(|e| e.model_cleared_at_ms)
+                .is_some_and(|c| last_turn.at_ms <= c);
+            if cleared {
+                return None;
+            }
+            self.pin_from_turn(&last_turn)
+        });
+        let (target_route, target_model) = self.target_for_pin(pin.as_ref());
+        let effort_scope = self.session_effort_scope(
+            Some(&session_id),
+            target_route.as_deref(),
+            target_model.as_deref(),
+        );
         SESSION_PIN
             .scope(
                 pin,
-                self.run_pinned(
-                    &session_id,
-                    prompt,
-                    approver,
-                    on_event,
-                    cancel,
-                    opts,
-                    validate,
+                crate::reasoning::scope_session_effort(
+                    effort_scope,
+                    self.run_pinned(
+                        &session_id,
+                        prompt,
+                        approver,
+                        on_event,
+                        cancel,
+                        opts,
+                        validate,
+                    ),
                 ),
             )
             .await
@@ -7182,6 +7407,7 @@ impl Agent {
                         .map(|r| r.model)
                         .or_else(|| self.model())
                         .unwrap_or_else(|| "unknown".into());
+                    let effort = self.sent_effort_for(&answered, &answered_model);
                     let record = crate::session::TurnRoute {
                         turn: turn + 1,
                         at_ms: cost.at_ms,
@@ -7192,6 +7418,7 @@ impl Agent {
                         completion_tokens: cost.completion_tokens,
                         cached_tokens: cost.cached_tokens,
                         window_tokens: cost.window_tokens,
+                        effort: Some(effort),
                     };
                     if let Err(e) = self.store.record_turn_route(session_id, &record) {
                         tracing::debug!(error = %e, "a turn's route was not recorded");
@@ -8173,6 +8400,7 @@ impl Agent {
                             .map(|r| r.model)
                             .or_else(|| self.model())
                             .unwrap_or_else(|| "unknown".into());
+                        let effort = self.sent_effort_for(&answered, &answered_model);
                         let record = crate::session::TurnRoute {
                             turn: budget + 1,
                             at_ms: cost.at_ms,
@@ -8183,6 +8411,7 @@ impl Agent {
                             completion_tokens: cost.completion_tokens,
                             cached_tokens: cost.cached_tokens,
                             window_tokens: cost.window_tokens,
+                            effort: Some(effort),
                         };
                         if let Err(e) = self.store.record_turn_route(session_id, &record) {
                             tracing::debug!(error = %e, "the budget summary's route was not recorded");
@@ -18469,6 +18698,183 @@ memory = {memory:?}
             rows[0].window_tokens,
             Some(200_000),
             "the hop moved the window the row is filed under: {rows:?}"
+        );
+    }
+
+    /// `#2697`: every turn records the effort the answering route actually sent, and a fresh
+    /// agent on the same store continues on that route, model and effort with no `session_pins`
+    /// row.
+    #[tokio::test]
+    async fn turn_routes_records_sent_effort_and_restores_across_restart() {
+        use crate::config::{ChainSource, ProviderConfig};
+        use crate::reasoning::Dial;
+
+        let dir = tempfile::tempdir().unwrap();
+        struct Down;
+        #[async_trait]
+        impl ChatProvider for Down {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Err(Error::Provider(crate::error::ProviderFailure::Transport {
+                    url: "http://127.0.0.1:1/main".into(),
+                    message: "connection refused".into(),
+                    sent: false,
+                }))
+            }
+        }
+        let session;
+        {
+            let second = Scripted::new(vec![Message::assistant("from second")]);
+            let a = agent(Arc::clone(&second), dir.path(), 10)
+                .with_routes(
+                    vec![
+                        AgentRoute {
+                            name: "main".into(),
+                            label: "main".into(),
+                            config: ProviderConfig {
+                                model: "main-model".into(),
+                                base_url: "http://127.0.0.1:1/main".into(),
+                                reasoning_effort: Some("low".into()),
+                                ..Default::default()
+                            },
+                            provider: Arc::new(Down),
+                        },
+                        AgentRoute {
+                            name: "second".into(),
+                            label: "second".into(),
+                            config: ProviderConfig {
+                                model: "second-model".into(),
+                                base_url: "http://127.0.0.1:1/second".into(),
+                                reasoning_effort: Some("high".into()),
+                                ..Default::default()
+                            },
+                            provider: Arc::clone(&second) as Arc<dyn ChatProvider>,
+                        },
+                    ],
+                    ChainSource::Fallback,
+                )
+                .with_route_dials(vec![
+                    Arc::new(Dial::new(Some("low".into()))),
+                    Arc::new(Dial::new(Some("high".into()))),
+                ]);
+            session = seeded(&a, "hello");
+            a.run(Some(&session), "hi", &DenyAll, &|_| {})
+                .await
+                .unwrap();
+
+            let rows = a.store().turn_routes(&session).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].served_by, "second");
+            assert_eq!(rows[0].effort.as_deref(), Some("high"));
+        }
+
+        // Restart: new agent on the same store, with no session_pins row.
+        let main2 = Scripted::new(vec![Message::assistant("should not answer")]);
+        let second2 = Scripted::new(vec![Message::assistant("continued on second")]);
+        let a2 = agent(Arc::clone(&main2), dir.path(), 10)
+            .with_routes(
+                vec![
+                    AgentRoute {
+                        name: "main".into(),
+                        label: "main".into(),
+                        config: ProviderConfig {
+                            model: "main-model".into(),
+                            base_url: "http://127.0.0.1:1/main".into(),
+                            reasoning_effort: Some("low".into()),
+                            ..Default::default()
+                        },
+                        provider: Arc::clone(&main2) as Arc<dyn ChatProvider>,
+                    },
+                    AgentRoute {
+                        name: "second".into(),
+                        label: "second".into(),
+                        config: ProviderConfig {
+                            model: "second-model".into(),
+                            base_url: "http://127.0.0.1:1/second".into(),
+                            reasoning_effort: Some("high".into()),
+                            ..Default::default()
+                        },
+                        provider: Arc::clone(&second2) as Arc<dyn ChatProvider>,
+                    },
+                ],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![
+                Arc::new(Dial::new(Some("low".into()))),
+                Arc::new(Dial::new(Some("high".into()))),
+            ]);
+        assert!(a2.session_pin(&session).is_none());
+        assert_eq!(
+            a2.session_target(Some(&session)),
+            (Some("second".into()), Some("second-model".into()))
+        );
+        assert_eq!(
+            a2.reasoning_report_for_session(Some(&session)).label,
+            "high"
+        );
+
+        a2.run(Some(&session), "next", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(second2.seen.lock().unwrap().len(), 1);
+        assert_eq!(main2.seen.lock().unwrap().len(), 0);
+    }
+
+    /// `#2697`: per-session effort overrides in `session_effort` do not leak across sessions on
+    /// the same `Agent`.
+    #[tokio::test]
+    async fn per_session_effort_is_isolated_between_sessions() {
+        use crate::config::{ChainSource, ProviderConfig};
+        use crate::reasoning::Dial;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            Message::assistant("reply a"),
+            Message::assistant("reply b"),
+        ]);
+        let a = agent(Arc::clone(&p), dir.path(), 10)
+            .with_routes(
+                vec![AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        reasoning_effort: Some("medium".into()),
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(&p) as Arc<dyn ChatProvider>,
+                }],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![Arc::new(Dial::new(Some("medium".into())))]);
+        let sa = seeded(&a, "session a");
+        let sb = seeded(&a, "session b");
+        a.store().save_session_effort(&sa, Some("high")).unwrap();
+        a.store().save_session_effort(&sb, Some("low")).unwrap();
+
+        assert_eq!(a.reasoning_report_for_session(Some(&sa)).label, "high");
+        assert_eq!(a.reasoning_report_for_session(Some(&sb)).label, "low");
+
+        a.run(Some(&sa), "hi a", &DenyAll, &|_| {}).await.unwrap();
+        a.run(Some(&sb), "hi b", &DenyAll, &|_| {}).await.unwrap();
+
+        assert_eq!(
+            a.store()
+                .last_turn_route(&sa)
+                .unwrap()
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            a.store()
+                .last_turn_route(&sb)
+                .unwrap()
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("low")
         );
     }
 

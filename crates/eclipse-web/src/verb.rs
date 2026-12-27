@@ -11,7 +11,7 @@
 //! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
 //! `/resume` in the browser says where it lives rather than becoming a question about resuming.
 
-use crate::app::{apply_model_for, apply_reasoning_on, apply_setting, AppState, Stopped};
+use crate::app::{apply_model_for, apply_reasoning_on_target, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
 use eclipse_core::maintenance;
 
@@ -402,20 +402,23 @@ pub async fn serve(
         // they act on; `conversation_agent` is the one place that decides whose it is.
         "/reasoning" => match conversation_agent(st, bot) {
             Err(why) => Answer::refused(why),
-            Ok(agent) => match arg.is_empty() {
-                true => Answer::said(reasoning_readout(&agent)),
-                false => {
-                    let level = if arg == "default" {
-                        None
-                    } else {
-                        Some(arg.to_string())
-                    };
-                    match apply_reasoning_on(&agent, level) {
-                        Ok(answer) => Answer::said(reasoning_line(&answer)),
-                        Err((_, why)) => Answer::refused(why),
+            Ok(agent) => {
+                let scoped = if bot.is_none() { session } else { None };
+                match arg.is_empty() {
+                    true => Answer::said(reasoning_readout(&agent, scoped)),
+                    false => {
+                        let level = if arg == "default" {
+                            None
+                        } else {
+                            Some(arg.to_string())
+                        };
+                        match apply_reasoning_on_target(&agent, scoped, level) {
+                            Ok(answer) => Answer::said(reasoning_line(&answer)),
+                            Err((_, why)) => Answer::refused(why),
+                        }
                     }
                 }
-            },
+            }
         },
         // `#285`: the dashboard owns the switch now, and the answer is `Yolo::apply`'s sentence —
         // the same words the terminal prints, because the wording lives in `eclipse-core` where
@@ -646,10 +649,16 @@ fn reasoning_line(answer: &serde_json::Value) -> String {
 
 /// `#1525`: the agent the front will answer on, not the dashboard's. `conversation_agent` decides
 /// which one that is; this only reads it.
-fn reasoning_readout(agent: &eclipse_core::runtime::Agent) -> String {
-    let report = agent.reasoning_report();
+fn reasoning_readout(agent: &eclipse_core::runtime::Agent, session: Option<&str>) -> String {
+    let report = agent.reasoning_report_for_session(session);
+    let (route, model) = agent.session_target(session);
+    let control = if session.is_some() {
+        agent.reasoning_control_for_target(route.as_deref(), model.as_deref())
+    } else {
+        agent.reasoning_control()
+    };
     let mut out = format!("effort: {} — {}", report.label, report.sentence());
-    match agent.reasoning_control() {
+    match control {
         Some(eclipse_core::provider::Reasoning::Policy(policy)) => {
             let words = policy.vocabulary();
             if !words.is_empty() {
@@ -697,10 +706,11 @@ fn status_readout(
         }
     );
     if let Some(agent) = agent {
+        let report = agent.reasoning_report_for_session(session);
         out.push_str(&format!(
             "\neffort: {} — {}",
-            agent.reasoning_report().label,
-            agent.reasoning_report().sentence()
+            report.label,
+            report.sentence()
         ));
         out.push_str(&format!("\nmax iterations: {}", agent.max_iterations()));
     }
@@ -1228,7 +1238,7 @@ mod tests {
         // one of those words.
         bot.reasoning().set_session(Some("high".into()));
         let first_of = |agent: &eclipse_core::runtime::Agent| {
-            reasoning_readout(agent)
+            reasoning_readout(agent, None)
                 .lines()
                 .next()
                 .unwrap_or_default()
