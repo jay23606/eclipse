@@ -17,6 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.2**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release on top of 0.41.1: how a
+  turn ended is recorded with the session (`eclipse_core::verdict`, a `sessions.last_verdict`
+  column) and read by the dashboard row, `eclipse sessions list` and the Android app (`#2701`).
+  Config shape unchanged: **39**.
 - **0.41.1**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair release on top of 0.41.0: every
   session row in the dashboard names the model and effort its last turn actually used (`#2697`),
@@ -73,6 +78,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.2** | A repair release: how a turn ended is recorded with the session rather than re-derived per front. `eclipse_core::verdict` turns the run's own ending plus the transcript's newest row into one word — `answered`, `budget`, `stopped`, `interrupted` or `failed` — so a Stop pressed between steps and a turn that died holding an unanswered tool call are told apart; `sessions` gains a `last_verdict` column with its own migration, `/api/sessions` carries `verdict`, and the dashboard row, `eclipse sessions list` and the Android app all draw the same word, with an answered turn drawing nothing (`#2701`) — config shape does not move (**39**) |
 | **0.41.1** | A repair release: every session row in the dashboard names the model and effort its last turn actually used, from the newest `turn_routes` row rather than from the pin, so a row can no longer claim a model that never answered it and a row with no pin no longer says nothing (`#2697`); `turn_routes` gains an `effort` column recorded from the dial that built the request, a `session_effort` table makes the level per-session and durable, and `resolve_session_target` resolves pin > last recorded turn > lane pick > chain head so opening a session continues on what its row showed — config shape does not move (**39**) |
 | **0.41.0** | The last two of the six context-hygiene issues. A warm server prefix cache defers a compaction and the deferral is printed, naming the cache share and the reading's age — not a veto: a large reclaim or a request far past its rail still compacts, a provider that reports no cache activity is unchanged, and `/compress` is never gated (`#2684`); and a picture's price is learned per `endpoint|model` from the server's own prompt counts, smoothed and clamped, persisted so a fresh session starts calibrated, cold start still 900 (`#2686`) — config shape goes to **39** (`context.cache_window_secs`, `context.picture_tokens`) |
 | **0.40.0** | The second rail (`#2688`): `context.max_messages` caps the message count of a request beside the token rails — over it the plan drops whole turns, the tail rules intact, and the trim note says which rail fired — config shape goes to **38** (`context.max_messages`) |
@@ -127,7 +133,13 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.41.1 is released**: every session row in the dashboard names the model and effort its last
+**0.41.2 is released**: how a turn ended is recorded with the session instead of being re-derived
+per front — `eclipse_core::verdict` turns the run's own ending plus the transcript's newest row
+into one word, `sessions` gains a `last_verdict` column, `/api/sessions` carries it, and the
+dashboard row, `eclipse sessions list` and the Android app all draw the same word (`#2701`).
+Config shape does not move (**39**).
+
+**0.41.1 is released**: every session row in the dashboard named the model and effort its last
 turn actually used, and opening the session continues on exactly that — `turn_routes` gains an
 `effort` column recorded from the dial that built the request, `session_effort` makes the level
 per-session and durable, and `resolve_session_target` resolves `pin > last recorded turn > lane pick

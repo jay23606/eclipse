@@ -596,6 +596,11 @@
   #sessions li.session.active .pinmodel { color:var(--accent); opacity:.62; }
   #sessions li.session .pinmodel.hopped,
   #sessions li.session.active .pinmodel.hopped { color:var(--warn); opacity:.85; }
+  /* `#2701`: how that turn ended, when it is news — `interrupted`, `failed`, `budget` or
+     `stopped`. Painted on the same line the model sits on, in the same register, so a row that
+     went wrong reads at a glance without opening it and without a second line in the rail. */
+  #sessions li.session .pinmodel.verdict,
+  #sessions li.session.active .pinmodel.verdict { color:var(--warn); opacity:.9; }
   /* One control per row. The menu exists in the DOM whether or not it is open — a node built on
      hover cannot be reached by Tab — and the ⋮ stays invisible until the row is hovered, focused,
      or the menu is open. */
@@ -3802,6 +3807,17 @@
       pinTag.textContent = 'no runs';
       pinTag.title = 'no recorded turn yet' +
         (s.target ? ' \u2014 next turn uses ' + modelText(s.target.model || s.target.route, s.target.route) : '');
+    }
+    // `#2701`: how that turn ended, when it is news. The word is the server's own (`interrupted`,
+    // `failed`, `budget`, `stopped`), appended to the line the model sits on rather than given a
+    // line of its own — a rail three lines tall per row is unscannable (`#1323`). An answered turn
+    // is not news and draws nothing.
+    if (s.verdict && s.verdict.news) {
+      const why = s.verdict.note ? s.verdict.note : s.verdict.sentence;
+      pinTag.classList.add('verdict');
+      pinTag.textContent += ' \u00b7 ' + s.verdict.kind;
+      pinTag.title = (pinTag.title ? pinTag.title + '\n' : '') +
+        'last turn: ' + s.verdict.kind + (why ? ' \u2014 ' + why : '');
     }
     // `#2513`: the server's answer for what this row's next turn uses — the pin, else the last
     // recorded turn, else the lane's pick, else the chain head.
