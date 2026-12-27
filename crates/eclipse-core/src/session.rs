@@ -91,6 +91,25 @@ pub struct TurnRoute {
     pub cached_tokens: Option<u64>,
     #[serde(default)]
     pub window_tokens: Option<u64>,
+    /// The reasoning effort the request actually went out with (`#2697`).
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// Per-session reasoning effort override stored beside `session_pins` (`#2697`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffort {
+    /// Explicit effort level (`Some("high")`, `Some("omit")`), or `None` when the reader returned
+    /// to the route's file default.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Unix milliseconds when `save_session_effort` was last called (`None` if only
+    /// `model_cleared_at_ms` has been recorded on this row).
+    #[serde(default)]
+    pub effort_at_ms: Option<u64>,
+    /// Unix milliseconds when `unpin_session` cleared the session back to the lane/file default.
+    #[serde(default)]
+    pub model_cleared_at_ms: Option<u64>,
 }
 
 /// The route and model one *session* chose (`#2426`).
@@ -2842,8 +2861,8 @@ impl SessionStore {
         self.with_db(|db| {
             db.conn.execute(
                 "INSERT INTO turn_routes (session_id, turn, at_ms, route, model, served_by,
-                    prompt_tokens, completion_tokens, cached_tokens, window_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    prompt_tokens, completion_tokens, cached_tokens, window_tokens, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id,
                     row.turn as i64,
@@ -2855,9 +2874,37 @@ impl SessionStore {
                     row.completion_tokens.map(|n| n as i64),
                     row.cached_tokens.map(|n| n as i64),
                     row.window_tokens.map(|n| n as i64),
+                    &row.effort,
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// The newest recorded turn for one session, if it has one (`#2697`).
+    pub fn last_turn_route(&self, id: &str) -> Result<Option<TurnRoute>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let row = db
+                .conn
+                .query_row(
+                    "SELECT turn, at_ms, route, model, served_by, effort FROM turn_routes
+                     WHERE session_id = ?1 ORDER BY at_ms DESC, turn DESC LIMIT 1",
+                    params![id],
+                    |r| {
+                        Ok(TurnRoute {
+                            turn: r.get::<_, i64>(0)? as usize,
+                            at_ms: r.get::<_, i64>(1)? as u64,
+                            route: r.get(2)?,
+                            model: r.get(3)?,
+                            served_by: r.get(4)?,
+                            effort: r.get(5)?,
+                            ..TurnRoute::default()
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
         })
     }
 
@@ -2870,7 +2917,7 @@ impl SessionStore {
     pub fn last_turn_routes(&self) -> Result<std::collections::HashMap<String, TurnRoute>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT session_id, turn, at_ms, route, model, served_by FROM turn_routes
+                "SELECT session_id, turn, at_ms, route, model, served_by, effort FROM turn_routes
                  ORDER BY at_ms DESC, turn DESC",
             )?;
             let mut rows = stmt.query([])?;
@@ -2883,6 +2930,7 @@ impl SessionStore {
                     route: r.get(3)?,
                     model: r.get(4)?,
                     served_by: r.get(5)?,
+                    effort: r.get(6)?,
                     ..TurnRoute::default()
                 });
             }
@@ -2902,7 +2950,7 @@ impl SessionStore {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT turn, at_ms, route, model, served_by, prompt_tokens, completion_tokens,
-                        cached_tokens, window_tokens
+                        cached_tokens, window_tokens, effort
                  FROM turn_routes WHERE session_id = ?1 ORDER BY at_ms, turn",
             )?;
             let rows = stmt
@@ -2917,6 +2965,7 @@ impl SessionStore {
                         completion_tokens: r.get::<_, Option<i64>>(6)?.map(|n| n as u64),
                         cached_tokens: r.get::<_, Option<i64>>(7)?.map(|n| n as u64),
                         window_tokens: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+                        effort: r.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3147,6 +3196,10 @@ impl SessionStore {
                    route = ?2, model = ?3, at_ms = ?4",
                 params![id, &pin.route, &pin.model, now_ms() as i64],
             )?;
+            db.conn.execute(
+                "UPDATE session_effort SET model_cleared_at_ms = NULL WHERE session_id = ?1",
+                params![id],
+            )?;
             Ok(())
         })
     }
@@ -3160,6 +3213,92 @@ impl SessionStore {
                 params![id],
             )?;
             Ok(())
+        })
+    }
+
+    /// Read this session's stored effort override or model-clear marker, if any (`#2697`).
+    pub fn session_effort(&self, id: &str) -> Result<Option<SessionEffort>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let row = db
+                .conn
+                .query_row(
+                    "SELECT effort, effort_at_ms, model_cleared_at_ms
+                     FROM session_effort WHERE session_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(SessionEffort {
+                            effort: r.get(0)?,
+                            effort_at_ms: r.get::<_, Option<i64>>(1)?.map(|n| n as u64),
+                            model_cleared_at_ms: r.get::<_, Option<i64>>(2)?.map(|n| n as u64),
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// Persist a per-session reasoning effort pick (`Some(level)`) or explicit file-default
+    /// reset (`None`) beside `session_pins` (`#2697`).
+    pub fn save_session_effort(&self, id: &str, effort: Option<&str>) -> Result<()> {
+        validate_id(id)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        let effort = effort
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty());
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO session_effort (session_id, effort, effort_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   effort = ?2, effort_at_ms = ?3",
+                params![id, &effort, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record that the user explicitly cleared this session back to the lane/configured default,
+    /// so an older `turn_routes` row does not re-impose itself (`#2697`).
+    pub fn mark_session_model_cleared(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        if !self.try_exists(id)? {
+            return Ok(());
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO session_effort (session_id, model_cleared_at_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   model_cleared_at_ms = ?2",
+                params![id, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every session that has a stored effort override or clear marker (`#2697`).
+    pub fn all_session_efforts(&self) -> Result<std::collections::HashMap<String, SessionEffort>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, effort, effort_at_ms, model_cleared_at_ms FROM session_effort",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        SessionEffort {
+                            effort: r.get(1)?,
+                            effort_at_ms: r.get::<_, Option<i64>>(2)?.map(|n| n as u64),
+                            model_cleared_at_ms: r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+            Ok(rows)
         })
     }
 
@@ -4326,6 +4465,13 @@ impl Db {
                 )
                 .map_err(db_err(&path))?;
             }
+            // `#2697`: the reasoning effort the turn actually sent on the wire. Nullable so
+            // pre-existing rows read honestly as `None` (nothing recorded) rather than guessing
+            // from `config.toml`.
+            if !has_column(&tx, "turn_routes", "effort").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE turn_routes ADD COLUMN effort TEXT")
+                    .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -4677,12 +4823,21 @@ CREATE TABLE IF NOT EXISTS session_pins (
   at_ms      INTEGER NOT NULL
 );
 
+-- `#2697`: per-session reasoning effort overrides and explicit resets beside `session_pins`.
+CREATE TABLE IF NOT EXISTS session_effort (
+  session_id          TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  effort              TEXT,
+  effort_at_ms        INTEGER,
+  model_cleared_at_ms INTEGER
+);
+
 -- `#2425`: which route and model actually served each turn, append-only.
 --
 -- `sessions.last_cost` keeps the *last* turn's numbers and nothing else, so which model served
 -- turn N was an inference from `window_tokens` and a wall-clock tok/s identity. This is the
 -- answer as a row: the route in force when the turn started, the model that answered, who served
--- it (`primary`, or the fallback route a hop landed on), and the turn's own token counts.
+-- it (`primary`, or the fallback route a hop landed on), the turn's own token counts, and the
+-- effort level the request actually sent.
 CREATE TABLE IF NOT EXISTS turn_routes (
   session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   turn              INTEGER NOT NULL,
@@ -4694,6 +4849,7 @@ CREATE TABLE IF NOT EXISTS turn_routes (
   completion_tokens INTEGER,
   cached_tokens     INTEGER,
   window_tokens     INTEGER,
+  effort            TEXT,
   PRIMARY KEY (session_id, turn, at_ms)
 );
 CREATE INDEX IF NOT EXISTS turn_routes_by_session ON turn_routes(session_id, turn);
@@ -8752,6 +8908,7 @@ mod tests {
             completion_tokens: Some(50),
             cached_tokens: Some(200),
             window_tokens: Some(327_680),
+            effort: Some("medium".into()),
         };
         store
             .record_turn_route(id, &row(1, "default", "primary", 100))
@@ -8794,5 +8951,105 @@ mod tests {
             .unwrap();
         assert_eq!(store.turn_routes(a).unwrap().len(), 1);
         assert!(store.turn_routes(b).unwrap().is_empty());
+    }
+
+    /// `#2697`: a `sessions.db` from before `turn_routes.effort` existed gains the column in
+    /// place without touching pre-existing rows (`effort: None`, never guessed) and creates
+    /// `session_effort` beside `session_pins`.
+    #[test]
+    fn a_database_from_before_turn_effort_gains_the_column_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let dir = dir.path().join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                   title TEXT, preview TEXT, messages INTEGER NOT NULL DEFAULT 0,
+                   origin TEXT NOT NULL DEFAULT 'native');
+                 CREATE TABLE turn_routes (
+                   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                   turn INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+                   route TEXT NOT NULL, model TEXT NOT NULL, served_by TEXT NOT NULL,
+                   prompt_tokens INTEGER, completion_tokens INTEGER,
+                   cached_tokens INTEGER, window_tokens INTEGER,
+                   PRIMARY KEY (session_id, turn, at_ms));
+                 INSERT INTO sessions (id, created_ms, updated_ms, preview, messages, origin)
+                   VALUES ('s1', 1, 2, 'old session', 1, 'native');
+                 INSERT INTO turn_routes (session_id, turn, at_ms, route, model, served_by)
+                   VALUES ('s1', 1, 10, 'default', 'pc1/mistral-5-nano', 'primary');",
+            )
+            .unwrap();
+        }
+        let store = store(dir.path());
+        let old = store
+            .last_turn_route("s1")
+            .unwrap()
+            .expect("old turn_routes row still reads");
+        assert_eq!(old.model, "pc1/mistral-5-nano");
+        assert_eq!(
+            old.effort, None,
+            "an older row has no recorded effort and must not guess one"
+        );
+
+        store
+            .record_turn_route(
+                "s1",
+                &TurnRoute {
+                    turn: 2,
+                    at_ms: 20,
+                    route: "default".into(),
+                    model: "pc1/mistral-5-nano".into(),
+                    served_by: "primary".into(),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let newest = store.last_turn_route("s1").unwrap().unwrap();
+        assert_eq!(newest.turn, 2);
+        assert_eq!(newest.effort.as_deref(), Some("high"));
+
+        store.save_session_effort("s1", Some("low")).unwrap();
+        assert_eq!(
+            store
+                .session_effort("s1")
+                .unwrap()
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("low")
+        );
+    }
+
+    /// `#2697`: per-session effort overrides are isolated per session, distinguish an explicit
+    /// file-default reset from "never set", and preserve `effort` across `mark_session_model_cleared`.
+    #[test]
+    fn session_effort_is_per_session_and_preserves_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let a = "1796939987426-1677740-6";
+        let b = "1796939987427-1677740-7";
+        transcript(&store, a);
+        transcript(&store, b);
+
+        assert!(store.session_effort(a).unwrap().is_none());
+        store.save_session_effort(a, Some("high")).unwrap();
+        let row_a = store.session_effort(a).unwrap().unwrap();
+        assert_eq!(row_a.effort.as_deref(), Some("high"));
+        assert!(row_a.effort_at_ms.is_some());
+        assert!(store.session_effort(b).unwrap().is_none());
+
+        store.mark_session_model_cleared(a).unwrap();
+        let row_a = store.session_effort(a).unwrap().unwrap();
+        assert_eq!(row_a.effort.as_deref(), Some("high"));
+        assert!(row_a.model_cleared_at_ms.is_some());
+
+        store.save_session_effort(a, None).unwrap();
+        let row_a = store.session_effort(a).unwrap().unwrap();
+        assert_eq!(row_a.effort, None);
+        assert!(row_a.effort_at_ms.is_some());
+        assert!(row_a.model_cleared_at_ms.is_some());
     }
 }

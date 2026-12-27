@@ -544,11 +544,11 @@
   #sessions li:not(.session):not(.group):hover { background:var(--hover); }
   #sessions .meta { display:block; color:var(--dim); font-size:11px; white-space:nowrap;
     overflow:hidden; text-overflow:ellipsis; }
-  /* Rows are one line, 34 px tall, rounded — the same row material as a file row in the workspace
-     pane. The 24 px left inset is the ember's gutter, reserved on every row so a run starting or
-     ending never moves a title. */
-  #sessions li.session { display:flex; align-items:center; gap:8px; position:relative;
-    height:34px; margin:1px 8px; padding:0 4px 0 24px; border-radius:10px;
+  /* `#1323`, `#2697`: one line of title per session plus a quiet model+effort line beneath it.
+     The title gets the full row width (minus ⋮) so neither squeezes the other. */
+  #sessions li.session { display:grid; grid-template-columns:minmax(0, 1fr) auto;
+    align-items:center; column-gap:8px; row-gap:2px; position:relative;
+    min-height:42px; margin:1px 8px; padding:6px 4px 6px 24px; border-radius:10px;
     border:1px solid transparent;
     transition:background .14s ease, border-color .14s ease; }
   #sessions li.session:hover { background:color-mix(in srgb, var(--fg) 4%, transparent); }
@@ -583,28 +583,30 @@
      ⋮ three rows away from the name it belongs to. The tail is hidden; `title=` carries the whole
      title, on the first paint and after every refresh, so nothing is lost. */
   #sessions .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #sessions li.session .name { flex:1 1 auto; min-width:0; color:color-mix(in srgb, var(--fg) 82%, transparent);
+  #sessions li.session .name { grid-column:1; grid-row:1; min-width:0; color:color-mix(in srgb, var(--fg) 82%, transparent);
     transition:color .14s ease; }
   #sessions li.session:hover .name, #sessions li.session.active .name { color:var(--fg); }
   #sessions li.session.active .name { font-weight:500; }
-  /* `#2426`: the model a session pinned, beside its name — dim, one line, and cut by the row's
-     own overflow rather than wrapping it to two. */
-  #sessions .pinmodel { flex:none; max-width:104px; overflow:hidden; text-overflow:ellipsis;
-    white-space:nowrap; color:var(--dim); opacity:.65; font:10.5px/1 ui-monospace, monospace;
+  /* `#2426`, `#2697`: the model and effort the last turn actually used, under the name — dim,
+     one line, ellipsized cleanly at the row's width rather than squeezing the title. */
+  #sessions .pinmodel { grid-column:1; grid-row:2; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; color:var(--dim); opacity:.65; font:10.5px/1.2 ui-monospace, monospace;
     transition:opacity .14s ease; }
   #sessions li.session:hover .pinmodel { opacity:.9; }
   #sessions li.session.active .pinmodel { color:var(--accent); opacity:.62; }
+  #sessions li.session .pinmodel.hopped,
+  #sessions li.session.active .pinmodel.hopped { color:var(--warn); opacity:.85; }
   /* One control per row. The menu exists in the DOM whether or not it is open — a node built on
      hover cannot be reached by Tab — and the ⋮ stays invisible until the row is hovered, focused,
      or the menu is open. */
-  #sessions .dots { flex:none; width:24px; height:24px; border-radius:7px; background:transparent;
+  #sessions .dots { grid-column:2; grid-row:1 / span 2; align-self:center; width:24px; height:24px; border-radius:7px; background:transparent;
     border:0; color:var(--dim); font:14px/1 inherit; padding:0; cursor:pointer; opacity:0;
     display:grid; place-items:center;
     transition:opacity .13s ease, background .13s ease, color .13s ease; }
   #sessions li.session:hover .dots, #sessions li.session:focus-within .dots,
   #sessions li.session.active .dots, #sessions .dots[aria-expanded="true"] { opacity:1; }
   #sessions .dots:hover { color:var(--fg); background:color-mix(in srgb, var(--fg) 7%, transparent); }
-  #sessions .menu { position:absolute; right:6px; top:32px; z-index:30; min-width:156px;
+  #sessions .menu { position:absolute; right:6px; top:36px; z-index:30; min-width:156px;
     background:linear-gradient(180deg, color-mix(in srgb, var(--panel) 92%, var(--fg) 5%), var(--panel));
     border:1px solid color-mix(in srgb, var(--fg) 10%, transparent); border-radius:11px; padding:5px;
     box-shadow:0 18px 44px -8px rgb(0 0 0 / .7), inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent); }
@@ -3553,12 +3555,12 @@
 
   function clearStats() {
     // Only the turn's numbers are repainted, and they come from the store rather than from nothing:
-    // the effort is a fact about the process, not about the last request, so opening another
-    // session must not blank it (#264), and the numbers do not vanish because the pane changed
-    // (#344).
+    // the numbers do not vanish because the pane changed (#344), and both pills follow the
+    // newly active session (#2504, #2697).
     paintCost(costOf(sessionId));
     // `#2504`: opening another session changes the pill too when the two carry different pins.
     paintModel();
+    refreshEffort(true);
   }
 
   // `#723`: the panel. `data` is `/api/sessions/:id/activity` — `{counts, sections}` — or null,
@@ -3764,25 +3766,45 @@
     const label = (s.pinned ? '★ ' : '') + labelOf(s);
     name.textContent = label;
     name.title = label;
-    // `#2426`: a session that pinned its own route or model says so, so the sidebar answers "why
-    // is this one answering on another model" without opening it. No pin: the row answers on the
-    // lane default, and says nothing rather than naming it.
+    // `#2697`: every row names the model and effort its newest recorded turn actually used —
+    // never blank, and never claiming a pin that has not run yet answered a previous turn.
     const pinned = s.pin ? (s.pin.model || s.pin.route || '') : '';
-    let pinTag = null;
     if (pinned) {
-      pinTag = document.createElement('span');
-      pinTag.className = 'pinmodel';
-      pinTag.textContent = pinned;
-      pinTag.title = 'this session answers on ' + pinned + ' — a /model pick, not the lane default';
       li.dataset.pin = pinned;
       // `#2504`: the whole pin, so the stats row's pill can name the model and its route the same
-      // way a pick does (the visible tag above carries only the model).
+      // way a pick does.
       li.dataset.pinJson = JSON.stringify(s.pin);
     }
-    // `#2513`: the server's answer for what this row's next turn uses — the pin, else the lane's
-    // pick, else the chain head. Kept apart from the pin above because a row with no pin still
-    // has a target, and that target is not the configured chain's first route once a lane pick
-    // is in force.
+    const pinTag = document.createElement('span');
+    pinTag.className = 'pinmodel';
+    if (s.served) {
+      const servedModel = modelText(s.served.model || s.served.route, s.served.route);
+      const servedLabel = servedModel + (s.served.effort ? ' \u00b7 ' + s.served.effort : '');
+      const pendingPin = s.pin ? modelText(s.pin.model || s.pin.route, s.pin.route) : '';
+      const pinDisagrees = !!(pendingPin && pendingPin !== servedModel);
+      if (s.served.hopped) {
+        pinTag.classList.add('hopped');
+        pinTag.textContent = servedLabel;
+        pinTag.title = 'last turn was answered by ' + servedLabel + ' after a fallback hop' +
+          (pendingPin ? '; next turn pinned to ' + pendingPin : '');
+      } else if (pinDisagrees) {
+        pinTag.textContent = servedLabel + ' \u2192 ' + pendingPin;
+        pinTag.title = 'last turn ran on ' + servedLabel + '; next turn pinned to ' + pendingPin;
+      } else {
+        pinTag.textContent = servedLabel;
+        pinTag.title = 'last turn ran on ' + servedLabel;
+      }
+    } else if (pinned) {
+      const pinnedText = modelText(s.pin.model || s.pin.route, s.pin.route);
+      pinTag.textContent = 'next: ' + pinnedText;
+      pinTag.title = 'pinned to ' + pinnedText + ' \u2014 no recorded turn yet';
+    } else {
+      pinTag.textContent = 'no runs';
+      pinTag.title = 'no recorded turn yet' +
+        (s.target ? ' \u2014 next turn uses ' + modelText(s.target.model || s.target.route, s.target.route) : '');
+    }
+    // `#2513`: the server's answer for what this row's next turn uses — the pin, else the last
+    // recorded turn, else the lane's pick, else the chain head.
     if (s.target) li.dataset.targetJson = JSON.stringify(s.target);
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
@@ -3822,7 +3844,7 @@
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
     // `#2488`: the pin tag is the row's, not the name's — `.name.textContent` is quoted back by
     // `showOpen` and prefilled by `rename`, so the model must not be read as part of the title.
-    li.append(name, ...(pinTag ? [pinTag] : []), dots, menu);
+    li.append(name, pinTag, dots, menu);
     return li;
   }
 
@@ -3982,7 +4004,10 @@
   function listSignature(rows) {
     return (rows || [])
       .map(s => [s.id, s.updated_ms || 0, s.title || '', s.messages || 0,
+        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',
         (s.target && s.target.route) || '', (s.target && s.target.model) || '',
+        (s.served && s.served.route) || '', (s.served && s.served.model) || '',
+        (s.served && s.served.effort) || '',
         s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : ''].join('\u001f'))
       .join('\u001e');
   }
@@ -4783,8 +4808,9 @@
       }
       closeModels();
       modelLabel.focus();
-      // `#2517`: another route is another dial — the strip follows the pick.
-      refreshEffort();
+      // `#2517`, `#2697`: another route is another dial — the strip and sidebar follow the pick.
+      refreshEffort(true);
+      refreshSessions(true);
       status.textContent = 'the next turn uses ' + modelText(data.model, data.route);
     } catch (e) { modelNote.textContent = String(e); }
   }
@@ -4816,8 +4842,8 @@
   // `#2517`: the effort strip follows the open session's target route — its pin, else the lane's
   // pick, else the chain head — so a reload, a click on another session or a model pick cannot
   // leave the configured chain's level on the row while the session's next turn carries another.
-  async function refreshEffort() {
-    if (Date.now() < effortHeldUntil) return;
+  async function refreshEffort(force) {
+    if (!force && Date.now() < effortHeldUntil) return;
     const id = sessionId;
     try {
       const r = await fetch('/api/reasoning' + (id ? '?session=' + encodeURIComponent(id) : ''));
@@ -4908,8 +4934,11 @@
     } else {
       effortNote.textContent = (isOff
         ? 'off for this session — the next turn carries this route\'s off. ' : '') +
-        'this dashboard only: the next turn uses it, a reload keeps it, and it is gone when ' +
-        'eclipse-web restarts. config.toml is not touched — the settings page writes the file.';
+        (sessionId
+          ? 'this session only: the next turn uses it, and it stays across a reload or restart. ' +
+            'config.toml is not touched — the settings page writes the file.'
+          : 'this dashboard only: the next turn uses it, a reload keeps it, and it is gone when ' +
+            'eclipse-web restarts. config.toml is not touched — the settings page writes the file.');
     }
     const first = menuRows(effortMenu)[0];
     if (first) first.focus();
@@ -5479,7 +5508,17 @@
     }
     modelLabel.title = MODEL_TITLE;
     if (target) {
-      modelLabel.textContent = modelText(target.model || target.route, target.route);
+      const targetText = modelText(target.model || target.route, target.route);
+      modelLabel.textContent = targetText;
+      if (served) {
+        const servedText = modelText(served.model || served.route, served.route);
+        if (servedText !== targetText) {
+          modelLabel.title = 'next turn uses ' + targetText +
+            ' — last turn ran on ' + servedText + '. Click to switch';
+        }
+      } else if (row && row.dataset.pin) {
+        modelLabel.title = 'pinned to ' + targetText + ' — no recorded turn yet. Click to switch';
+      }
       return;
     }
     if (routeData && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
@@ -7591,7 +7630,7 @@
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
         // `#2513`: a `/model` line's answer carries the target the pick left in force, so the
         // pill moves on the command itself rather than waiting for the list tick.
-        if (data.model) { setModelTarget(data.model, data.route); refreshEffort(); }
+        if (data.model) { setModelTarget(data.model, data.route); refreshEffort(true); }
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;

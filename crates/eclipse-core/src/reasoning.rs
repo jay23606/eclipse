@@ -722,7 +722,22 @@ impl Dial {
     /// What the next request should ask for: the session's override, else this route's own
     /// declaration, else the file's default.
     pub fn effort(&self) -> Option<String> {
-        match self.session.chosen() {
+        self.effort_with_scope(None)
+    }
+
+    fn effective_chosen(&self, scope: Option<&EffortScope>) -> Option<Option<String>> {
+        let active = scope
+            .cloned()
+            .or_else(|| SESSION_EFFORT.try_with(|s| s.clone()).ok().flatten());
+        match active {
+            Some(EffortScope::Override(level)) => Some(level),
+            Some(EffortScope::FileDefault) => None,
+            None => self.session.chosen(),
+        }
+    }
+
+    fn effort_with_scope(&self, scope: Option<&EffortScope>) -> Option<String> {
+        match self.effective_chosen(scope) {
             // `#2003`: a session that asked for no field answers with the word the wire already
             // understands for "no field". It used to answer `None`, which the provider read as
             // "nothing asked" — so the route's declared default (`medium`) went out while the
@@ -755,7 +770,7 @@ impl Dial {
 
     /// Whether a session override is in force.
     pub fn overridden(&self) -> bool {
-        self.session.chosen().is_some()
+        self.effective_chosen(None).is_some()
     }
 
     /// The level in force, with the one clause that makes an override visible: `high`,
@@ -778,7 +793,15 @@ impl Dial {
     /// (`/model`), and a copy taken at construction is how a read-out starts describing a backend
     /// the session left behind.
     fn resolution(&self, default: Option<&str>) -> (Option<String>, String) {
-        let session_level = self.session.chosen();
+        self.resolution_with_scope(default, None)
+    }
+
+    fn resolution_with_scope(
+        &self,
+        default: Option<&str>,
+        scope: Option<&EffortScope>,
+    ) -> (Option<String>, String) {
+        let session_level = self.effective_chosen(scope);
         match session_level {
             // `/reasoning <level>`: the session's own answer, and it says so. `omit` is a word a
             // session may choose (`#278`), and the report calls the outcome what it is.
@@ -896,14 +919,84 @@ impl Dial {
     /// session override and no file value, that is the level the next request carries — and the
     /// label says `not sent`, not a guessed level, when even that is absent.
     pub fn in_force_report(&self, default: Option<&str>) -> InForce {
-        let (level, in_force) = self.resolution(default);
+        self.in_force_report_with_scope(default, None)
+    }
+
+    fn in_force_report_with_scope(
+        &self,
+        default: Option<&str>,
+        scope: Option<&EffortScope>,
+    ) -> InForce {
+        let (level, in_force) = self.resolution_with_scope(default, scope);
+        let overridden = self.effective_chosen(scope).is_some();
         InForce {
             label: level.clone().unwrap_or_else(|| NOT_SENT.to_string()),
-            by_default: level.is_some() && !self.overridden() && self.configured().is_none(),
+            by_default: level.is_some() && !overridden && self.configured().is_none(),
             in_force,
-            session: self.overridden(),
+            session: overridden,
             resolved: String::new(),
         }
+    }
+}
+
+/// Per-run task-local effort override so concurrent sessions on a shared `Agent` keep their own
+/// effort without mutating the process-wide `Dial`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortScope {
+    /// Use this session's override (`Some(level)` or `None` for `OMIT`), ignoring `Dial.session.chosen`.
+    Override(Option<String>),
+    /// Use the route's file/declared default, ignoring `Dial.session.chosen`.
+    FileDefault,
+}
+
+tokio::task_local! {
+    static SESSION_EFFORT: Option<EffortScope>;
+}
+
+/// Scope `SESSION_EFFORT` to one run's task.
+pub async fn scope_session_effort<F: std::future::Future>(
+    scope: Option<EffortScope>,
+    fut: F,
+) -> F::Output {
+    SESSION_EFFORT.scope(scope, fut).await
+}
+
+/// The exact level string that goes on the wire for `asked` under `control`, or `None` when
+/// nothing is sent (`not sent`).
+pub fn sent_effort(
+    control: Option<&crate::provider::Reasoning>,
+    asked: Option<&str>,
+    base_url: Option<&str>,
+) -> Option<String> {
+    use crate::provider::Reasoning;
+    match control {
+        Some(Reasoning::Off) | None => None,
+        Some(Reasoning::Policy(policy)) => match policy.resolve_at(asked, base_url) {
+            Wire::Set(serde_json::Value::String(level)) => Some(level),
+            Wire::Set(serde_json::Value::Bool(false)) | Wire::Body(_) => Some("none".to_string()),
+            Wire::Set(serde_json::Value::Bool(true)) => clean(asked)
+                .or_else(|| clean(policy.default_effort()))
+                .filter(|l| !is_omit(l)),
+            Wire::Set(_) => clean(asked),
+            Wire::Omit(_) => None,
+        },
+        Some(Reasoning::Undeclared) => {
+            clean(asked).filter(|l| !is_omit(l) && l != "off" && is_level(l))
+        }
+    }
+}
+
+/// The effort label recorded in `turn_routes` for what the request actually sent.
+pub fn sent_effort_label(
+    control: Option<&crate::provider::Reasoning>,
+    asked: Option<&str>,
+    base_url: Option<&str>,
+) -> String {
+    match control {
+        Some(_) => sent_effort(control, asked, base_url).unwrap_or_else(|| NOT_SENT.to_string()),
+        None => clean(asked)
+            .filter(|l| !is_omit(l))
+            .unwrap_or_else(|| NOT_SENT.to_string()),
     }
 }
 
@@ -920,8 +1013,24 @@ pub fn report_for(
     control: Option<&crate::provider::Reasoning>,
     base_url: Option<&str>,
 ) -> InForce {
-    let mut report = dial.in_force_report(control.and_then(|c| c.declared_default()));
-    report.resolved = sentence(control, dial.effort().as_deref(), base_url);
+    report_with_scope(dial, None, control, base_url)
+}
+
+/// [`report_for`] evaluated under an explicit [`EffortScope`] without mutating the shared dial.
+pub fn report_with_scope(
+    dial: &Dial,
+    scope: Option<&EffortScope>,
+    control: Option<&crate::provider::Reasoning>,
+    base_url: Option<&str>,
+) -> InForce {
+    let mut report =
+        dial.in_force_report_with_scope(control.and_then(|c| c.declared_default()), scope);
+    let asked = dial.effort_with_scope(scope);
+    if control.is_some() {
+        report.label = sent_effort(control, asked.as_deref(), base_url)
+            .unwrap_or_else(|| NOT_SENT.to_string());
+    }
+    report.resolved = sentence(control, asked.as_deref(), base_url);
     report
 }
 
