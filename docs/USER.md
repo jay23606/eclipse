@@ -6025,6 +6025,15 @@ attached yourself is never rewritten, and the transcript keeps every picture. A 
 anyway costs one retry with the older pictures retired, planned against 70 % of the cap when the
 answer named one, and the refusal names the size that was sent, the cap and what was done about it.
 
+There is also a **ceiling on the message count** (`#2688`, `[context] max_messages`, `0` = off by
+default). The token rails decide *when* to compact; this one says whether the history is even
+allowed to grow — several OpenAI-compatible servers cap the number of messages whatever the tokens
+say, and a chat template that iterates messages pays per message regardless of size. It is a
+ceiling, not a trigger: over it, the plan drops whole turns until the request is at the ceiling,
+with the tail rules untouched — the newest turn always stays, and a tool call never loses its
+result. `eclipse context show -s` and `eclipse context show` print the ceiling before it bites, and
+the trim note says the message ceiling was what fired rather than the token budget.
+
 Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
 `[context] prune`, on by default). Between "the history fits" and "compile the middle away" there
 used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.

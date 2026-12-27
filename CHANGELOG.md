@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-27
+
+The second rail: a session can now be held to a ceiling on how many messages one request carries,
+not only on how many estimated tokens. The config shape goes to **38** — `context.max_messages`.
+
+### A message-count ceiling beside the token rails (`#2688`)
+
+Every decision about whether a request fits was arithmetic over `estimate_message_tokens`, which
+charges a message four tokens of framing plus `chars/4`. A session of four hundred tiny turns — a
+status check, a confirmation, a one-line tool result — costs 1 600 tokens of pure overhead against
+a couple of hundred of content, and many OpenAI-compatible servers cap message count whatever the
+tokens say. There was no count anywhere in the decision, only `dropped.messages` as an *output* of
+a plan.
+
+`context.max_messages` (0 = off, the shipped value) is the second rail: a ceiling, not a trigger.
+Over it the plan gives up whole units, oldest first, until the request is at the ceiling, and the
+tail rules are untouched — a cut falls on a turn or step boundary, so a tool call is never
+separated from its result, and the newest turn is never dropped at any setting. `Windows.rail`
+records whether the token budget or the message ceiling fired, so the trim note and the compiled
+handoff say the true one; `eclipse context show` and `context show -s` print the ceiling before it
+bites.
+
 ## [0.39.0] — 2026-12-27
 
 Three of the six context-hygiene issues: the config shape goes to **37** for the batch, and only

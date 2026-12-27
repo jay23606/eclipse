@@ -496,28 +496,57 @@ pub struct Trimmed {
     pub messages: usize,
 }
 
+/// Which ceiling a plan ran into (`#2688`). The note the model reads names it, because
+/// "trimmed 3 older turns" and "trimmed to the message ceiling" are different sentences and a
+/// person reading a shrunken request deserves the true one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rail {
+    /// Nothing was dropped — the history fit both ceilings.
+    #[default]
+    None,
+    /// The token rail (`context.compact_at` / `provider.context_budget_tokens`) fired.
+    Tokens,
+    /// The message-count ceiling (`context.max_messages`) fired, on its own or as well.
+    Messages,
+}
+
+impl Rail {
+    /// What the note says the shortening was for.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::None => "the context budget",
+            Self::Tokens => "the context budget",
+            Self::Messages => "the message ceiling (`context.max_messages`)",
+        }
+    }
+}
+
 /// The note placed in the system prompt in place of dropped turns.
-pub fn trim_note(t: Trimmed) -> String {
+///
+/// `#2688`: `rail` is which ceiling fired — the token budget or the message-count ceiling — so a
+/// request shortened by the count says so instead of claiming the budget did it.
+pub fn trim_note(t: Trimmed, rail: Rail) -> String {
     format!(
-        "[trimmed {} older turn{} ({} message{}) to fit the context budget; \
-         earlier conversation is not shown]",
+        "[trimmed {} older turn{} ({} message{}) to fit {}; earlier conversation is not shown]",
         t.turns,
         if t.turns == 1 { "" } else { "s" },
         t.messages,
         if t.messages == 1 { "" } else { "s" },
+        rail.reason(),
     )
 }
 
 /// The line under a compiled handoff: how much it stands in for, and that the handoff itself is
 /// what replaced it — "earlier conversation is not shown" would be a lie once it is.
-pub fn compiled_tail(t: Trimmed) -> String {
+pub fn compiled_tail(t: Trimmed, rail: Rail) -> String {
     format!(
-        "[compiled {} older turn{} ({} message{}) into the handoff above; every [#N] row is still \
-         in the session and one session_search away]",
+        "[compiled {} older turn{} ({} message{}) into the handoff above, to fit {}; every [#N] row \
+         is still in the session and one session_search away]",
         t.turns,
         if t.turns == 1 { "" } else { "s" },
         t.messages,
         if t.messages == 1 { "" } else { "s" },
+        rail.reason(),
     )
 }
 
@@ -551,6 +580,9 @@ pub struct Windows {
     /// bounded by `protect_last_n` alone, exactly as it was before `#1315`.
     pub tail_budget_tokens: usize,
     pub dropped: Trimmed,
+    /// `#2688`: which ceiling the plan ran into. `Rail::None` when nothing was dropped, so the
+    /// note the model reads can name the rail that actually fired.
+    pub rail: Rail,
 }
 
 impl Windows {
@@ -709,6 +741,11 @@ pub fn plan_forced(
     // No rail at all, rather than an enormous one: the planner answers "drop nothing" when the
     // history fits, and half of `usize::MAX` is a number no real history reaches — which is how a
     // forced compaction came to be a no-op (`#562`).
+    //
+    // `#2688`: a forced compaction is a person asking, or an endpoint that already refused — so
+    // only the token rail's absence is spelled here, and the count ceiling is read from the
+    // process's own `[context] max_messages` by the caller. A ceiling that never applies to
+    // `/compress` would let a session sit over it for ever.
     plan(
         system,
         history,
@@ -717,6 +754,7 @@ pub fn plan_forced(
         protect_last_n,
         tail_budget_tokens,
         true,
+        count_rail(),
     )
 }
 
@@ -736,7 +774,31 @@ pub fn plan_windows(
         protect_last_n,
         tail_budget_tokens,
         false,
+        count_rail(),
     )
+}
+
+/// The message-count ceiling in force for this process (`#2688`), or `0` for none.
+///
+/// A thread-local set by whoever built the agent from `[context] max_messages`, because the two
+/// public planners take no config — they are called from the CLI's readouts, the compaction
+/// verifier and the runtime with the numbers the caller already holds, and a seventh positional
+/// argument on each of them would be the wrong shape for a knob that is one global setting. The
+/// tests that need a ceiling set it here; the shipped default is 0, which is off.
+pub fn count_rail() -> usize {
+    COUNT_RAIL.with(|c| c.get())
+}
+
+/// Set the message-count ceiling for this thread. `0` turns the rail off, which is the default.
+pub fn set_count_rail(max_messages: usize) {
+    COUNT_RAIL.with(|c| c.set(max_messages));
+}
+
+thread_local! {
+    /// `#2688`: the ceiling `plan` reads, set once per thread from `[context] max_messages`.
+    /// A cell rather than a parameter because `plan_windows`' six-argument shape is used from
+    /// thirty-odd call sites, four of them in other crates, and none of them owns the config.
+    static COUNT_RAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The one planner, with `forced` as the only difference between the two callers.
@@ -746,6 +808,7 @@ pub fn plan_windows(
 /// whatever the history costs. Everything else (which turns count as a turn, that a cut never
 /// separates a tool call from its result, that a `protect_last_n` of 0 still keeps one) is shared,
 /// which is what keeps the two paths from drifting.
+#[allow(clippy::too_many_arguments)]
 fn plan(
     system: &Message,
     history: &[Message],
@@ -754,14 +817,20 @@ fn plan(
     protect_last_n: usize,
     tail_budget_tokens: usize,
     forced: bool,
+    max_messages: usize,
 ) -> Windows {
     let nothing = Windows::default();
-    if history.is_empty() || (!forced && budget_tokens == 0) {
+    if history.is_empty() || (!forced && budget_tokens == 0 && max_messages == 0) {
         return nothing;
     }
     let used = estimate_message_tokens(system) + fixed_tokens;
     let total: usize = history.iter().map(estimate_message_tokens).sum();
-    if !forced && used + total <= budget_tokens {
+    // `#2688`: a second rail, cheap and independent of the estimate. The token rail decides *when*
+    // to compact; this one says whether the history is even allowed to grow — a count is a hard
+    // structural limit some endpoints enforce whatever the tokens say, so the answer is to compact
+    // at least as hard as the ceiling needs, never to compact early.
+    let over_count = max_messages > 0 && history.len() > max_messages;
+    if !forced && !over_count && used + total <= budget_tokens {
         return nothing;
     }
     let starts = turn_starts(history);
@@ -845,6 +914,41 @@ fn plan(
     } else {
         0
     };
+    // `#2688`: the count ceiling. The token plan above can leave a request over it — that is the
+    // whole case the rail exists for, a session of many tiny messages the estimate prices far
+    // below the budget. So the tail gives up whole units, oldest first, until the request is at the
+    // ceiling. The tail rules are untouched: a cut falls on a unit boundary, so a tool call is
+    // never separated from its result, and the newest unit — the turn, or the step, in progress —
+    // is never dropped at any setting.
+    let mut tail_start = tail_start;
+    let mut tail_spend = tail_spend;
+    let mut count_bound = false;
+    if max_messages > 0 {
+        // The newest unit's own start, which is the floor `tail_start` may not pass.
+        let newest_unit_start = units.iter().map(|&(s, _)| s).max().unwrap_or(tail_start);
+        while head_end + (history.len() - tail_start) > max_messages
+            && tail_start < newest_unit_start
+        {
+            // The next unit boundary after `tail_start`: dropping to it drops exactly one unit.
+            let next = units
+                .iter()
+                .map(|&(s, _)| s)
+                .find(|&s| s > tail_start && s <= newest_unit_start);
+            let Some(next) = next else { break };
+            // What the units now dropped had been spending, so `tail_tokens` stays the tail's own.
+            tail_spend = tail_spend.saturating_sub(
+                history[tail_start..next]
+                    .iter()
+                    .map(estimate_message_tokens)
+                    .sum::<usize>(),
+            );
+            tail_start = next;
+            count_bound = true;
+        }
+    }
+    // The early return comes *after* the count rail: a history the token arithmetic leaves whole
+    // is exactly the case the ceiling exists for, and returning above it would have made the rail
+    // a no-op on every session it was filed about.
     if head_end >= tail_start {
         return nothing;
     }
@@ -870,6 +974,16 @@ fn plan(
                     .count()
             },
             messages: tail_start - head_end,
+        },
+        // `#2688`: which ceiling the request was shortened for. The count rail wins when it is what
+        // left the request over — the plan may have been under the token budget the whole time,
+        // which is exactly the session the issue was filed about.
+        rail: if count_bound {
+            Rail::Messages
+        } else if !forced && used + total > budget_tokens {
+            Rail::Tokens
+        } else {
+            Rail::None
         },
     }
 }
@@ -966,7 +1080,9 @@ pub fn trim_to_budget(
         DEFAULT_PROTECT_LAST_N,
         0,
     );
-    let note = windows.drops_anything().then(|| trim_note(windows.dropped));
+    let note = windows
+        .drops_anything()
+        .then(|| trim_note(windows.dropped, windows.rail));
     (
         assemble(system, history, windows, note.as_deref()),
         windows.dropped,
@@ -1182,11 +1298,12 @@ mod tests {
                 dropped: Trimmed {
                     turns: 4,
                     messages: 16
-                }
+                },
+                rail: Rail::Tokens,
             },
             "the ask and the newest turn; the middle pays"
         );
-        let note = compiled_tail(w.dropped);
+        let note = compiled_tail(w.dropped, w.rail);
         let msgs = assemble(&sys, &h, w, Some(&note));
         assert_eq!(&msgs[1..5], &h[..4]);
         assert_eq!(&msgs[5..], &h[20..]);
@@ -1204,6 +1321,85 @@ mod tests {
         assert_eq!(off, Windows::default());
         assert_eq!(assemble(&sys, &h, off, None)[0], sys);
         assert_eq!(assemble(&sys, &h, off, None).len(), h.len() + 1);
+    }
+
+    /// `#2688`: `context.max_messages = 0` (the shipped default) changes nothing at all — the plan
+    /// is byte-identical to what it was before the key existed.
+    #[test]
+    fn a_count_ceiling_of_zero_is_off_and_changes_nothing() {
+        set_count_rail(0);
+        let h = history(6);
+        let sys = Message::system("s");
+        let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 2 + 5;
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N, 0);
+        // The same plan the token arithmetic alone gives: the count rail contributes nothing.
+        assert_eq!(w.rail, Rail::Tokens);
+        assert_eq!(w.tail_start, 20);
+        assert!(!h.is_empty());
+    }
+
+    /// `#2688`: a history under the token rail but over the count ceiling still gets trimmed, and
+    /// the plan says which rail fired — the note the model reads is a different sentence.
+    #[test]
+    fn a_history_under_the_token_rail_but_over_the_count_ceiling_is_trimmed_and_says_which() {
+        let h = history(10);
+        let sys = Message::system("s");
+        // A rail so high the token arithmetic drops nothing at all.
+        let roomy = 1_000_000;
+        assert!(
+            !plan_windows(&sys, &h, roomy, 0, DEFAULT_PROTECT_LAST_N, 0).drops_anything(),
+            "the token rail alone leaves this history whole"
+        );
+        // The same call with a message ceiling under `history.len()`: it trims, and the tail rules
+        // are intact — the newest turn is still kept whole and no tool call lost its result.
+        set_count_rail(20);
+        let w = plan_windows(&sys, &h, roomy, 0, DEFAULT_PROTECT_LAST_N, 0);
+        set_count_rail(0);
+        assert!(!h.is_empty());
+        assert!(w.drops_anything(), "the count ceiling dropped something");
+        assert_eq!(
+            w.rail,
+            Rail::Messages,
+            "and the plan says the count rail was what fired"
+        );
+        let kept = w.head_end + (h.len() - w.tail_start);
+        assert!(
+            kept <= 20,
+            "the request is at or under the ceiling: {kept} messages kept of 20"
+        );
+        // A call never loses its result: the cut fell on a turn boundary, so the tail starts on a
+        // user message. Four turns fit the ceiling beside the head — 4 + 16 = 20, whole turns.
+        assert_eq!(
+            h[w.tail_start].role,
+            Role::User,
+            "the tail starts on a turn"
+        );
+        assert_eq!(kept, 20, "the ceiling is met exactly, not stepped past");
+        // And the note names the count ceiling rather than the budget.
+        let note = trim_note(w.dropped, w.rail);
+        assert!(
+            note.contains("max_messages"),
+            "the note says which rail fired: {note}"
+        );
+        assert!(!note.contains("context budget"), "{note}");
+    }
+
+    /// `#2688`: with a ceiling set the tail never drops below one unit — the turn in progress is
+    /// the live state, whatever the ceiling asks for.
+    #[test]
+    fn the_count_ceiling_never_drops_the_newest_turn() {
+        let h = history(3);
+        let sys = Message::system("s");
+        set_count_rail(1);
+        let w = plan_windows(&sys, &h, 1_000_000, 0, DEFAULT_PROTECT_LAST_N, 0);
+        set_count_rail(0);
+        assert!(!h.is_empty());
+        let newest_turn = h.len() - 4;
+        assert_eq!(
+            w.tail_start, newest_turn,
+            "the newest turn stays whole even at a ceiling of one message"
+        );
+        assert_eq!(w.rail, Rail::Messages);
     }
 
     /// The ask survives when there is room for it: it is the goal, and a summary of a goal is

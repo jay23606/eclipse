@@ -667,6 +667,10 @@ pub struct Agent {
     /// floors a pass must clear, and how many turns at the end are out of reach. `enabled = false`
     /// is exactly the behaviour before the key existed.
     prune: crate::prune::PruneConfig,
+    /// `#2688`: the message-count ceiling from `[context] max_messages`, `0` = off. Read at the plan
+    /// site, not at build time: the planner is a free function with a thread-local rail, and the
+    /// thread that drives a run is not the thread that built the agent.
+    max_messages: usize,
     /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
     /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
     protect_last_tokens: Option<usize>,
@@ -1400,6 +1404,7 @@ impl Agent {
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             prune: crate::prune::PruneConfig::default(),
+            max_messages: 0,
             protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
@@ -1818,6 +1823,7 @@ impl Agent {
             // is a separate stage. Naming it keeps the initialiser exhaustive, so a new key is a
             // compile error here rather than a silent default.
             prune: self.prune.enabled,
+            max_messages: crate::context::count_rail(),
         };
         policy.budget_reserving(self.context_window(), self.reply_reservation())
     }
@@ -2159,6 +2165,12 @@ impl Agent {
     /// shipped key and the planner's behaviour cannot disagree.
     pub fn with_prune(mut self, prune: crate::prune::PruneConfig) -> Self {
         self.prune = prune;
+        self
+    }
+
+    /// The message-count ceiling (`#2688`), from `[context] max_messages`. `0` is off.
+    pub fn with_max_messages(mut self, max_messages: usize) -> Self {
+        self.max_messages = max_messages;
         self
     }
 
@@ -3908,6 +3920,8 @@ impl Agent {
             protect_last_n: cfg.context.protect_last_n,
             ..crate::prune::PruneConfig::default()
         })
+        // `#2688`: the second rail, off unless the file asks for one.
+        .with_max_messages(cfg.context.max_messages)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -5001,6 +5015,8 @@ Rules, and an answer that breaks them is thrown away whole:
         history: &[Message],
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
+        // `#2688`: which ceiling fired, so the note under the handoff names the true one.
+        rail: crate::context::Rail,
         cancel: &crate::cancel::Cancel,
     ) -> Result<(String, JudgementStatus, MemoryStatus)> {
         // The window, by the store's own message numbers: the counts beside them say how big the
@@ -5053,7 +5069,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 "compaction: a stored handoff covers this drop"
             );
             return Ok((
-                format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed)),
+                format!(
+                    "{}\n\n{}",
+                    h.text,
+                    crate::context::compiled_tail(trimmed, rail)
+                ),
                 status,
                 MemoryStatus::Reused,
             ));
@@ -5095,7 +5115,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let handoff = crate::compact::compile(turns, &options);
         if handoff.trim().is_empty() {
             return Ok((
-                crate::context::trim_note(trimmed),
+                crate::context::trim_note(trimmed, rail),
                 status,
                 MemoryStatus::NotUsed,
             ));
@@ -5169,7 +5189,10 @@ Rules, and an answer that breaks them is thrown away whole:
                 };
         }
         Ok((
-            format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed)),
+            format!(
+                "{handoff}\n\n{}",
+                crate::context::compiled_tail(trimmed, rail)
+            ),
             status,
             memory,
         ))
@@ -6267,6 +6290,10 @@ impl Agent {
                 || self
                     .compact_forced
                     .load(std::sync::atomic::Ordering::Relaxed);
+            // `#2688`: the message-count ceiling, published for this thread before any plan runs.
+            // Read here rather than at build time because the planner is a free function and the
+            // thread driving the run is not the one that built the agent.
+            crate::context::set_count_rail(self.max_messages);
             let mut windows = if forced_now {
                 // `#2582`: a refused request is re-planned as a forced one for this turn only —
                 // `compact_forced` is `/compress`, process-wide and permanent, and a refusal is
@@ -6352,6 +6379,7 @@ impl Agent {
                         planned,
                         windows.dropped(),
                         trimmed,
+                        windows.rail,
                         cancel,
                     )
                     .await?;
@@ -6440,9 +6468,10 @@ impl Agent {
                 let (n, j, m) = self
                     .compiled_note(
                         Some(session_id),
-                        &history,
+                        planned,
                         tighter.dropped(),
                         tighter.dropped,
+                        tighter.rail,
                         cancel,
                     )
                     .await?;
@@ -18858,6 +18887,52 @@ memory = {memory:?}
             std::path::Path::new(named).is_file(),
             "the stub names a file that exists: {named}"
         );
+    }
+
+    /// `#2688`: a session under the token rail but over the message ceiling is planned down to the
+    /// ceiling, and the note the model reads names the count rail rather than the token budget.
+    /// Asserted on the request the provider was sent, so a plan that ignored the ceiling is red.
+    #[tokio::test]
+    async fn a_session_over_the_message_ceiling_is_planned_down_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // Six one-line tool turns: many tiny messages is exactly the shape the count rail is for,
+        // and the token arithmetic is given a rail it will never reach.
+        let mut script = blob_steps(6);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        let mut a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            8,
+        )
+        .with_context_policy(0.7, 6, 328_000, 6_000)
+        .with_max_messages(4);
+        // The prune is off: what this test asserts is the planner's own cut.
+        a = a.with_prune(crate::prune::PruneConfig {
+            enabled: false,
+            ..crate::prune::PruneConfig::default()
+        });
+
+        let run = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the answering request");
+        // The ceiling counts the history; the system message is the request's own.
+        let history = last.len() - 1;
+        assert!(
+            history <= 4,
+            "the request is at or under the ceiling of 4 messages: {history} sent"
+        );
+        let system = last[0].content.as_deref().unwrap_or_default();
+        assert!(
+            system.contains("max_messages"),
+            "the note names the count rail: {system:.400}"
+        );
+        crate::context::set_count_rail(0);
     }
 
     /// `#2582`: the request is refused as over the endpoint's window, the same turn is planned
