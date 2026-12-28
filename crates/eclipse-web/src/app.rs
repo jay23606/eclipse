@@ -10602,10 +10602,11 @@ mod tests {
         );
     }
 
-    /// `#2718`, `#2720`, `#2719`: the page half of the markdown contract, asserted on the shipped
-    /// file the way the other page tests are. A table row is its own class with the head row
-    /// weighted, a nested list item is indented by the depth the parse named, and emphasis is a
-    /// flag on the span so a bold word inside a link label is bold *and* underlined.
+    /// `#2718`, `#2746`: the page half of the markdown contract, asserted on the shipped file the
+    /// way the other page tests are. A table is a *grid* — one `grid-template-columns` for the
+    /// whole table, its rows `display:contents` so every cell of it is an item of that one grid —
+    /// a nested list item is indented by the depth the parse named, and emphasis is a flag on the
+    /// span so a bold word inside a link label is bold *and* underlined.
     #[test]
     fn the_page_draws_a_table_a_nested_list_and_stacked_emphasis() {
         assert!(
@@ -10614,6 +10615,41 @@ mod tests {
         );
         assert!(INDEX_HTML.contains("md-table-row"), "no table row class");
         assert!(INDEX_HTML.contains("md-table-head"), "no head row rule");
+        // `#2746`: a table row is a box of *cells* in one grid, not a paragraph of pipes.
+        assert!(
+            INDEX_HTML.contains(".msg.md .md-table { display: grid;"),
+            "the table is not a grid"
+        );
+        assert!(
+            INDEX_HTML.contains(".msg.md .md-table-row { display: contents; }"),
+            "a row is its own box, so its cells cannot share the table's column tracks"
+        );
+        assert!(
+            !INDEX_HTML.contains(".msg.md .md-table-row { display: block; }"),
+            "a block row is the bug: every row lays its cells out on its own"
+        );
+        assert!(
+            INDEX_HTML.contains("grid.style.gridTemplateColumns = 'repeat(' + columns + ', auto)'"),
+            "no single grid template for the table"
+        );
+        assert!(
+            INDEX_HTML.contains("function mdCells(line)"),
+            "the row is not split back into cells"
+        );
+        // The split is on the parse's own `bar` kind, never on the glyph: a cell that contains a
+        // `│` is one cell.
+        assert!(
+            INDEX_HTML.contains("if (kind === 'bar') cells.push([]);"),
+            "the cells are recovered by searching for the character"
+        );
+        assert!(
+            INDEX_HTML.contains("if (align) cell.style.textAlign = align;"),
+            "the alignment the parse handed the page is thrown away again"
+        );
+        assert!(
+            !INDEX_HTML.contains("row.dataset.align"),
+            "the alignment is still parked in a dataset no rule reads"
+        );
         assert!(
             INDEX_HTML.contains("if (name === 'list_item')"),
             "no list depth"
