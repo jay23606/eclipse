@@ -552,7 +552,38 @@ fn reply_lines(
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut out = Vec::new();
-    for line in md::parse_range(text, from, to) {
+    let parsed = md::parse_range(text, from, to);
+    let mut at = 0usize;
+    while at < parsed.len() {
+        // `#2746`: a table's rows are measured together, because a column's width belongs to the
+        // table and not to the row: one row cannot align itself.
+        if let md::LineKind::Table { align, .. } = &parsed[at].kind {
+            let mut end = at;
+            while end < parsed.len() && matches!(parsed[end].kind, md::LineKind::Table { .. }) {
+                end += 1;
+            }
+            let slice = &parsed[at..end];
+            let rows: Vec<&md::Line> = slice.iter().collect();
+            let widths = crate::markdown::table_widths(&rows, width);
+            let aligns = align.clone();
+            for line in slice {
+                let head = matches!(line.kind, md::LineKind::Table { head: true, .. });
+                let spans = match &widths {
+                    Some(w) => crate::markdown::table_row_spans(line, &aligns, w),
+                    None => line.spans.clone(),
+                };
+                let base = if head {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                out.extend(draw_styled(&spans, base, None, width, indent));
+            }
+            at = end;
+            continue;
+        }
+        let line = &parsed[at];
+        at += 1;
         // `gutter` is the frame's left edge for a code line. It is drawn on *every* row of a
         // wrapped line, so it sits outside the wrap — like the indent — rather than as the first
         // word of the code. `#918`: baked into the wrapped content, it stayed on the first row and
@@ -619,26 +650,42 @@ fn reply_lines(
             }
         };
         // A code line gives up two cells to the bar, so it wraps that much narrower — but only when
-        // the bar itself fits. At a width of one or two the bar is wider than the pane, so drawing it
-        // guarantees a row the terminal re-wraps, which is `#918` coming back from the other side
-        // (#948).
-        let bar = gutter.filter(|_| width > 2);
-        let budget = if bar.is_some() {
-            width.saturating_sub(2).max(1)
-        } else {
-            width
-        };
-        for row in styled_rows(&spans, budget) {
-            let mut parts = Vec::with_capacity(row.len() + 2);
-            parts.push(Span::styled(indent.to_string(), Style::default()));
-            if let Some(bar) = bar {
-                parts.push(Span::styled(bar.to_string(), Style::default().fg(DIM)));
-            }
-            for (text, style) in row {
-                parts.push(Span::styled(text, base.patch(style)));
-            }
-            out.push(Line::from(parts));
+        // the bar itself fits; `draw_styled` applies that rule.
+        out.extend(draw_styled(&spans, base, gutter, width, indent));
+    }
+    out
+}
+
+/// One line's spans wrapped to `width` and drawn under `base`, with an optional frame `bar` on every
+/// row of the wrap (`#2746`).
+///
+/// Shared by the body of the walk and by a table's rows: the wrap and the frame are the same rule
+/// for both, and a table row that wrapped differently from a paragraph would leave a column edge at
+/// a different x on the row that wrapped.
+fn draw_styled(
+    spans: &[md::Span],
+    base: Style,
+    bar: Option<&str>,
+    width: usize,
+    indent: &str,
+) -> Vec<Line<'static>> {
+    let bar = bar.filter(|_| width > 2);
+    let budget = if bar.is_some() {
+        width.saturating_sub(2).max(1)
+    } else {
+        width
+    };
+    let mut out = Vec::new();
+    for row in styled_rows(spans, budget) {
+        let mut parts = Vec::with_capacity(row.len() + 2);
+        parts.push(Span::styled(indent.to_string(), Style::default()));
+        if let Some(bar) = bar {
+            parts.push(Span::styled(bar.to_string(), Style::default().fg(DIM)));
         }
+        for (text, style) in row {
+            parts.push(Span::styled(text, base.patch(style)));
+        }
+        out.push(Line::from(parts));
     }
     out
 }
@@ -2794,6 +2841,48 @@ mod tests {
                 .collect();
             assert_eq!(rows, wrap(text, width), "{text:?} at width {width}");
         }
+    }
+
+    /// `#2746`: the interface knows its width, so a table is a table — every row's cells padded to
+    /// the widest cell of its column, so a column's edge lands on the same x on every row.
+    #[test]
+    fn a_table_in_the_transcript_aligns_its_columns_to_a_common_width() {
+        let text =
+            "| reply | why |\n|---|---|\n| short | a long answer here |\n| much longer | x |";
+        let lines = reply_fragment(text, 0, 60);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(rows.len(), 3, "the delimiter row is spent: {rows:?}");
+        // The indent is two spaces on every row (the margin), so the pipe's offset within the row
+        // is the column width — and it must be the same on all three rows.
+        let pipes: Vec<usize> = rows
+            .iter()
+            .map(|r| r.find('│').expect("every row carries its separator"))
+            .collect();
+        assert_eq!(
+            pipes,
+            vec![pipes[0]; 3],
+            "the cells of one table are not a common width: {rows:?}"
+        );
+        // `much longer` is the widest first-column cell at 11 cells, so the pipe sits 3 off the
+        // margin + 11 + 1: `  much longer │`.
+        assert_eq!(rows[2].trim_start(), "much longer │ x", "{rows:?}");
+        assert_eq!(
+            rows[1].trim_start(),
+            "short       │ a long answer here",
+            "{rows:?}"
+        );
+
+        // A table wider than the pane keeps the row the parse wrote: padding past the width would
+        // make the terminal re-wrap it wherever it liked.
+        let narrow = reply_fragment(text, 0, 12);
+        let row: String = narrow[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            !row.trim_start().contains("  │"),
+            "a table wider than the pane is not padded: {row:?}"
+        );
     }
 
     /// `#918`: a fence from the "show me a code snippet" prompt — wide (two-cell) emoji and the

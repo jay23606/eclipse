@@ -112,6 +112,22 @@ struct PrintState {
 }
 
 impl PrintState {
+    /// A state whose renderer pads a table to the terminal it was given (`#2746`).
+    fn at(width: Option<usize>) -> PrintState {
+        let mut state = PrintState::default();
+        if let Some(width) = width {
+            state.md = markdown::Renderer::with_width(width);
+        }
+        state
+    }
+
+    /// Forget the reply's own state and keep the terminal's width (`#2746`): the width is a fact
+    /// about the terminal, not about the answer that just finished.
+    fn reset(&mut self) {
+        let width = self.md.width();
+        *self = PrintState::at(width);
+    }
+
     /// Write the held-back partial line (markdown mode) and end any open line.
     fn close_line(&mut self, out: &mut dyn Write) {
         if !self.pending.is_empty() {
@@ -123,8 +139,9 @@ impl PrintState {
             let _ = writeln!(out);
         }
         // A table's head row is held one line until the delimiter under it arrives (`#2718`); a
-        // line that ends the reply has nothing left to wait for.
-        if let Some(rendered) = self.md.flush() {
+        // line that ends the reply has nothing left to wait for. And a table's rows are held until
+        // the table ends (`#2746`), so the flush can be several rows.
+        for rendered in self.md.flush() {
             let _ = writeln!(out, "{rendered}");
         }
         self.line_open = false;
@@ -158,6 +175,9 @@ impl EventPrinter {
 
     pub fn with_markdown(mut self, on: bool) -> Self {
         self.markdown = on;
+        if on {
+            self.state = Mutex::new(PrintState::at(markdown::terminal_width()));
+        }
         self
     }
 
@@ -205,14 +225,20 @@ impl EventPrinter {
                 if !state.streamed {
                     let text = sanitize(text, true);
                     if self.markdown {
-                        let _ = writeln!(out, "{}", markdown::render(&text));
+                        // `#2746`: the whole reply is painted at the terminal's width, so a table in
+                        // a non-streamed answer is aligned the way a streamed one is.
+                        let rendered = match state.md.width() {
+                            Some(width) => markdown::render_at(&text, width),
+                            None => markdown::render(&text),
+                        };
+                        let _ = writeln!(out, "{rendered}");
                     } else {
                         let _ = writeln!(out, "{text}");
                     }
                 } else {
                     state.close_line(out);
                 }
-                *state = PrintState::default();
+                state.reset();
             }
             // `#1485`: nothing here. A REPL or a one-shot run prints the answer and is read for it;
             // the retain's line belongs to a front that is still open when the bank answers, and
@@ -249,7 +275,7 @@ impl EventPrinter {
                 name, arguments, ..
             } => {
                 state.close_line(out);
-                *state = PrintState::default();
+                state.reset();
                 // `#2207`: the name is a plugin's or an MCP server's, and both display modes put
                 // it on the diagnostic stream — escaped, like the arguments beside it, so a `\r`
                 // in it cannot overwrite the line it is printed on.
@@ -279,7 +305,7 @@ impl EventPrinter {
                 judgement,
             } => {
                 state.close_line(out);
-                *state = PrintState::default();
+                state.reset();
                 let said = |j: &JudgementStatus| -> String {
                     match j {
                         JudgementStatus::Off => String::new(),
@@ -313,7 +339,7 @@ impl EventPrinter {
             }
             AgentEvent::SchemaRejected { error, retrying } => {
                 state.close_line(out);
-                *state = PrintState::default();
+                state.reset();
                 let what = if *retrying {
                     "did not match the schema; asking once more with the error"
                 } else {
@@ -333,7 +359,7 @@ impl EventPrinter {
             // it is: what the person said, in the middle of the answer it interrupted.
             AgentEvent::Steered { text, .. } => {
                 state.close_line(out);
-                *state = PrintState::default();
+                state.reset();
                 let _ = writeln!(err, "{}", style.dim(&format!("[you] {text}")));
             }
             // The status line owns this: printing here would fight with the prompt.

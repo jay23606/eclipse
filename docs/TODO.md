@@ -17,6 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.7**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release: a GFM pipe table was
+  drawn as a block of text with pipes in it on every surface, and is now columns — a grid in the
+  dashboard, padded columns in the interface and the printer (`#2746`). Config shape unchanged:
+  **39**.
 - **0.41.6**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A one-line repair: the model and effort
   menus dropped down over the composer after `#2717` moved their pills to the controls row; they
@@ -99,6 +104,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.7** | A repair release: a GFM pipe table was drawn as a block of text with pipes in it on every surface — one run of prose per row, the ` │ ` floating wherever that row's text ended, and the column alignment the delimiter row asked for parked in a `dataset` no CSS rule read. `md::table_cells_of` now splits a row back into its cells on the `Bar` span kind (never on the glyph, so a cell containing `│` is one cell) and every surface draws columns: one `.md-table` grid per table in the dashboard with `display:contents` rows and `text-align` per cell, padded columns at the pane's width in the interface, and the same at stdout's terminal width in the printer — a table wider than the width it has stays as the parse wrote it, and a table's rows are buffered until the table ends because a column width belongs to the whole table (`#2746`) — config shape does not move (**39**) |
 | **0.41.6** | A one-line repair: `#2717` moved the model and effort pills back to the controls row, which sits above the composer, but their menus stayed anchored to `top:calc(100% + 6px)` and dropped down over the box being typed into. They now hang from the pill's own bottom edge (`bottom:calc(100% + 6px)`), the rule `#cmdmenu` and `#attachmenu` already use — config shape does not move (**39**) |
 | **0.41.5** | A feature release: the markdown parser four surfaces draw from gained GFM pipe tables (a row is held one line until the `|---|` under it settles it; `LineKind::Table { align, head }`), nested list depth (`LineKind::ListItem { depth }`), backslash escapes, and a real CommonMark emphasis pass with emphasis as a `Style` flag on the span rather than a `Kind` — so a link's label can be bold and the target beside it stays plain (`#2718`–`#2725`); the dashboard's notice button opens its session again (`link.target` on the wire) and the model and effort pills are back on the controls row (`#2716`, `#2717`); an upgrade runs `doctor --offline` through the new binary after the swap and raises an `upgrade:<version>:doctor` notice (`#2715`); `eclipse tools list` reports each schema's byte cost and `docs/TECHNICAL.md` carries the measured `defer-heavy` sets (`#2714`); and a plugin index — one JSON file at a URL — adds `plugins index add\|list\|remove`, `plugins search` and `plugins install <name>[@<pin>]` (`#2713`) — config shape does not move (**39**) |
 | **0.41.4** | A repair release: a session that had written files took seconds to open, from the dashboard and the Android app alike. Each stored `write_file` row re-derived its diff on every read through `Checkpoints::before_write`, which ran a `git diff` over the whole snapshot through an index created per call and deleted after it — 4.7 s per row on a 31,801-file project; and it diffed the file *as it is now*, so one later write to the same path rewrote every earlier row's diff for that path (29 of 102 sessions in the live store write a path more than once). A `tool_changes` table now keeps each call's rows beside the verdict, written by the runtime on the live and the resumed path, and `Checkpoints::diff` seeds its index with the one path asked about instead of the whole tree (`#2709`) — config shape does not move (**39**) |
@@ -157,6 +163,10 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.7 is released**: a repair release — a GFM pipe table was drawn as a block of text with pipes
+in it on every surface, and is now columns: a grid in the dashboard, padded columns in the interface
+and the printer (`#2746`). Config shape does not move (**39**).
 
 **0.41.6 is released**: a one-line repair — the model and effort pickers dropped their menus down
 over the composer, because `#2717` put the two pills back on the controls row but their menus were

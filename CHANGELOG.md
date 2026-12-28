@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.7] — 2026-12-28
+
+A repair release: a GFM pipe table is a table on every surface that draws markdown, not a block of
+text with pipes in it. No config key moves, so the config shape does not move and this build ships
+**39**.
+
+### A table is columns, not a paragraph with pipes (`#2746`)
+
+`#2718` taught the parser to read a pipe table and stopped there. The parse handed each surface a
+row of spans and whether it was the head, and every surface drew the row as one run of prose — so a
+cell began wherever that row's own text ended, the ` │ ` floated with it, and on the dashboard the
+column alignment the delimiter row asked for went into a `dataset` no CSS rule read. The parse was
+right and is untouched; what was missing is that a row is **cells**. `md::table_cells_of` splits a
+row back into them on the `Bar` span kind the parse put between them — never on the `│` glyph, so a
+cell that contains one is still one cell — and the three surfaces draw columns from it. The
+dashboard gets one `.md-table` grid per table with a single `grid-template-columns` and
+`display:contents` rows, so every cell of the table is an item of one grid and its edges land on the
+same x on every row, each cell carrying its column's alignment as `text-align`. The interface and
+the printer pad each cell to the widest cell of its column at the width they know — the pane the
+interface draws into, stdout's terminal for the printer — spending the column's alignment on the
+pad, and leaving a table wider than that width exactly as the parse wrote it. A table's rows are
+buffered until the table ends, because a column width belongs to the whole table.
+
 ## [0.41.6] — 2026-12-28
 
 A one-line repair: the model and effort pickers dropped their menus down over the composer. No
