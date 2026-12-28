@@ -450,13 +450,12 @@ pub fn reply_fragment(text: &str, from: usize, width: usize) -> Vec<Line<'static
 ///
 /// The interface draws on whatever background the reader chose, so these are the colours `palette`
 /// publishes for both surfaces and no others: a token cannot be violet in the page and amber here.
-fn span_style(kind: md::Kind) -> Style {
-    match kind {
+fn span_style(kind: md::Kind, emphasis: md::Style) -> Style {
+    let base = match kind {
         md::Kind::Plain => Style::default(),
-        md::Kind::Strong => Style::default().add_modifier(Modifier::BOLD),
-        md::Kind::Em => Style::default().add_modifier(Modifier::ITALIC),
         md::Kind::Code => Style::default().fg(WARN),
         md::Kind::Link => Style::default().fg(USER).add_modifier(Modifier::UNDERLINED),
+        md::Kind::Url => Style::default().fg(DIM),
         md::Kind::Image => Style::default().fg(FAINT),
         md::Kind::Bullet => Style::default().fg(USER),
         md::Kind::Bar => Style::default().fg(DIM),
@@ -466,7 +465,17 @@ fn span_style(kind: md::Kind) -> Style {
         md::Kind::Number => Style::default().fg(rgb(eclipse_core::palette::CODE_NUMBER)),
         md::Kind::Func => Style::default().fg(rgb(eclipse_core::palette::CODE_FUNC)),
         md::Kind::Type => Style::default().fg(rgb(eclipse_core::palette::CODE_TYPE)),
+    };
+    // `#2719`, `#2721`: emphasis is a flag and not a kind, so a bold word inside a link's label
+    // is drawn bold *and* underlined instead of one replacing the other.
+    let mut out = base;
+    if emphasis.strong {
+        out = out.add_modifier(Modifier::BOLD);
     }
+    if emphasis.em {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    out
 }
 
 /// One line's spans, wrapped into rows of `width`, each row a list of styled runs.
@@ -481,9 +490,14 @@ fn styled_rows(spans: &[md::Span], width: usize) -> Vec<Vec<(String, Style)>> {
     }
     let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
     let chars: Vec<char> = plain.chars().collect();
-    let mut kinds: Vec<md::Kind> = Vec::with_capacity(chars.len());
+    // `#2721`: what each character is *and* how it is emphasised — a bold link label is one run of
+    // bold underlink, not two runs of different kinds.
+    let mut looks: Vec<(md::Kind, md::Style)> = Vec::with_capacity(chars.len());
     for span in spans {
-        kinds.extend(std::iter::repeat_n(span.kind, span.text.chars().count()));
+        looks.extend(std::iter::repeat_n(
+            (span.kind, span.style),
+            span.text.chars().count(),
+        ));
     }
     let (rows, starts) = wrap_spans(&plain, width);
     rows.iter()
@@ -494,9 +508,18 @@ fn styled_rows(spans: &[md::Span], width: usize) -> Vec<Vec<(String, Style)>> {
             let mut out: Vec<(String, Style)> = Vec::new();
             let mut k = 0;
             while k < len {
-                let kind = kinds.get(start + k).copied().unwrap_or(md::Kind::Plain);
+                let look = looks
+                    .get(start + k)
+                    .copied()
+                    .unwrap_or((md::Kind::Plain, md::Style::default()));
                 let mut j = k + 1;
-                while j < len && kinds.get(start + j).copied().unwrap_or(md::Kind::Plain) == kind {
+                while j < len
+                    && looks
+                        .get(start + j)
+                        .copied()
+                        .unwrap_or((md::Kind::Plain, md::Style::default()))
+                        == look
+                {
                     j += 1;
                 }
                 let text: String = if start + j <= chars.len() {
@@ -507,7 +530,7 @@ fn styled_rows(spans: &[md::Span], width: usize) -> Vec<Vec<(String, Style)>> {
                     // rather than lose it.
                     row.chars().skip(k).take(j - k).collect()
                 };
-                out.push((text, span_style(kind)));
+                out.push((text, span_style(look.0, look.1)));
                 k = j;
             }
             out
@@ -547,6 +570,7 @@ fn reply_lines(
                         format!("┌ {info}")
                     },
                     kind: md::Kind::Bar,
+                    style: md::Style::default(),
                 }],
                 None,
             ),
@@ -555,6 +579,7 @@ fn reply_lines(
                 vec![md::Span {
                     text: "└".to_string(),
                     kind: md::Kind::Bar,
+                    style: md::Style::default(),
                 }],
                 None,
             ),
@@ -575,7 +600,23 @@ fn reply_lines(
                 };
                 (base, line.spans.clone(), None)
             }
-            md::LineKind::Body => (Style::default(), line.spans.clone(), None),
+            // `#2718`: a table's head row is bold, and its cells are drawn the way any other
+            // line's spans are. A terminal cannot column-align without the width the parse does
+            // not hand it, so the alignment stays data — the ` │ ` separators carry the frame.
+            md::LineKind::Table { head, .. } => (
+                if *head {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+                line.spans.clone(),
+                None,
+            ),
+            // `#2720`: a list item's depth is a `Bar` span of indent, which `span_style` already
+            // draws dim — the row is a body line with its tree drawn in.
+            md::LineKind::ListItem { .. } | md::LineKind::Body => {
+                (Style::default(), line.spans.clone(), None)
+            }
         };
         // A code line gives up two cells to the bar, so it wraps that much narrower — but only when
         // the bar itself fits. At a width of one or two the bar is wider than the pane, so drawing it

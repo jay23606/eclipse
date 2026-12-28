@@ -52,10 +52,9 @@ fn rgb((r, g, b): (u8, u8, u8)) -> String {
 fn code_of(kind: Kind) -> String {
     match kind {
         Kind::Plain => String::new(),
-        Kind::Strong => "1".into(),
-        Kind::Em => "3".into(),
         Kind::Code => "33".into(),
         Kind::Link => "4;34".into(),
+        Kind::Url => "2".into(),
         Kind::Image => "2".into(),
         Kind::Bullet => "36".into(),
         Kind::Bar => "2".into(),
@@ -68,11 +67,32 @@ fn code_of(kind: Kind) -> String {
     }
 }
 
+/// The emphasis a span carries, as SGR parameters (`#2719`, `#2721`).
+///
+/// Emphasis is a flag on the span and not a kind, so a bold word inside a link's label is drawn
+/// bold *and* underlined: the two codes are joined rather than one replacing the other.
+fn emphasis_of(style: md::Style) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if style.strong {
+        out.push("1");
+    }
+    if style.em {
+        out.push("3");
+    }
+    out
+}
+
 /// Paint one line's spans under an enclosing style.
 fn paint(spans: &[md::Span], base: &str) -> String {
     let mut out = String::new();
     for span in spans {
-        let code = code_of(span.kind);
+        let mut codes: Vec<String> = Vec::new();
+        let kind = code_of(span.kind);
+        if !kind.is_empty() {
+            codes.push(kind);
+        }
+        codes.extend(emphasis_of(span.style).into_iter().map(String::from));
+        let code = codes.join(";");
         if code.is_empty() {
             out.push_str(&span.text);
         } else {
@@ -116,7 +136,12 @@ fn render_line(line: &md::Line) -> String {
             };
             format!("\x1b[{base}m{}{RESET}", paint(&line.spans, base))
         }
-        LineKind::Body => paint(&line.spans, ""),
+        // A table row draws its cells; the head is bold so the row under it reads as the head
+        // (`#2718`). A terminal table cannot be column-aligned without a width, which this
+        // renderer deliberately does not know, so the alignment stays in the parse.
+        LineKind::Table { head, .. } => paint(&line.spans, if *head { "1" } else { "" }),
+        // A list item's depth is a `Bar` span of indent, drawn like any other span.
+        LineKind::ListItem { .. } | LineKind::Body => paint(&line.spans, ""),
     }
 }
 
@@ -132,19 +157,29 @@ impl Renderer {
         self.parser.reset();
     }
 
-    /// Render one line (without its newline) to an ANSI string.
-    pub fn line(&mut self, line: &str) -> String {
-        render_line(&self.parser.line(line))
+    /// Render one line (without its newline) to ANSI, one string per line it settled.
+    ///
+    /// A table's head row is held back until the delimiter under it arrives (`#2718`), so one line
+    /// in can be two lines out, or none.
+    pub fn line(&mut self, line: &str) -> Vec<String> {
+        self.parser.line(line).iter().map(render_line).collect()
+    }
+
+    /// Anything the parser is still holding, for a reply that ends mid-table.
+    pub fn flush(&mut self) -> Option<String> {
+        self.parser.flush().map(|l| render_line(&l))
     }
 }
 
 /// Render a complete reply (lines separated by `\n`, no trailing newline added).
 pub fn render(text: &str) -> String {
     let mut r = Renderer::default();
-    text.split('\n')
-        .map(|l| r.line(l))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        out.extend(r.line(line));
+    }
+    out.extend(r.flush());
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -193,8 +228,9 @@ mod tests {
         assert_eq!(render("a *b* c"), "a \x1b[3mb\x1b[0m c");
         assert_eq!(render("a `b*c*` d"), "a \x1b[33mb*c*\x1b[0m d");
         assert_eq!(strip(&render("**bold *both* bold**")), "bold both bold");
-        // After the inner reset the outer bold is switched back on.
-        assert!(render("**bold *both* bold**").contains("\x1b[3mboth\x1b[0m\x1b[1m bold"));
+        // `#2719`: emphasis is a flag on the span and not a kind, so the words that are both
+        // carry both codes and the outer bold is not switched off by the inner italic.
+        assert!(render("**bold *both* bold**").contains("\x1b[1;3mboth\x1b[0m\x1b[1m bold"));
     }
 
     #[test]
@@ -305,24 +341,46 @@ mod tests {
         assert!(strip(&out).contains("    let s = \"x\"; // hi"));
     }
 
+    /// The one line `r.line(..)` rendered, for a line the parser settles in one go.
+    fn rendered(r: &mut Renderer, line: &str) -> String {
+        let mut out = r.line(line);
+        out.extend(r.flush());
+        out.join("\n")
+    }
+
     #[test]
     fn fence_needs_a_matching_closer_and_one_line_triple_ticks_are_inline() {
         let mut r = Renderer::default();
         r.line("````");
-        assert_eq!(strip(&r.line("```")), "│ ```", "shorter run does not close");
-        assert!(!r.line("x = 1").is_empty(), "still inside the fence");
-        assert_eq!(strip(&r.line("````")), "└", "four close four");
-        assert!(r.line("*x*").starts_with("\x1b[3m"));
+        assert_eq!(
+            strip(&rendered(&mut r, "```")),
+            "│ ```",
+            "shorter run does not close"
+        );
+        assert!(
+            !rendered(&mut r, "x = 1").is_empty(),
+            "still inside the fence"
+        );
+        assert_eq!(strip(&rendered(&mut r, "````")), "└", "four close four");
+        assert!(rendered(&mut r, "*x*").starts_with("\x1b[3m"));
         assert_eq!(strip(&render("```code``` here")), "code here");
         r.reset();
         r.line("~~~");
-        assert_eq!(strip(&r.line("x")), "│ x");
+        assert_eq!(strip(&rendered(&mut r, "x")), "│ x");
     }
 
+    /// `#2718`: a pipe table is drawn as a table — the head row bold, the cells behind a ` │ ` —
+    /// and a line that only looks like one stays as written.
     #[test]
-    fn tables_and_strikethrough_pass_through_untouched() {
-        assert_eq!(render("| a | b |\n|---|---|"), "| a | b |\n|---|---|");
-        assert_eq!(render("~~gone~~"), "~~gone~~");
+    fn a_pipe_table_renders_its_cells_and_strikethrough_passes_through() {
+        assert_eq!(strip(&render("| a | b |\n|---|---|")), "a │ b");
+        assert_eq!(
+            render("~~gone~~"),
+            "~~gone~~",
+            "strikethrough is left as written"
+        );
+        // A pipe line with no delimiter row under it is prose, drawn exactly as it arrived.
+        assert_eq!(render("| a | b |"), "| a | b |");
     }
 
     #[test]
