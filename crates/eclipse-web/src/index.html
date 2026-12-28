@@ -104,7 +104,9 @@
     background:color-mix(in srgb, var(--panel) 55%, transparent);
     font:11px/1.4 ui-monospace, monospace; color:var(--dim);
     transition:border-color .13s ease, color .13s ease; }
-  /* `#2561`: `#gwbtn` is the one pill that left this row, for the header. It keeps its own rule
+  /* `#2561` moved `#gwbtn` to the header and took the model and the effort pills with it;
+     `#2717` brought those two back here, so the gateway dot is the one pill still up there. It
+     keeps its own rule
      above (it is still the same pill), and `align-self:center` is what a flex item's baseline would
      not give it beside the two glyph boxes on either side. */
   #thinkbar #gwbtn { align-self:center; }
@@ -1628,29 +1630,6 @@
          it — the same bar the phone client puts beside the rail's toggle. -->
   <div id="open" hidden><span id="openname"></span><span id="openlive" hidden></span><small id="openid"></small></div>
     <span class="grow"></span>
-    <!-- The model is the most-changed setting in the app, so it sits in the row that already
-         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
-         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
-    <span id="modelwrap">
-      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
-              title="the model the next turn uses — click to switch">{{MODEL}}</button>
-      <div id="models" hidden role="menu" aria-label="model">
-        <div id="modellist"></div>
-        <div id="modelnote"></div>
-      </div>
-    </span>
-    <!-- The effort the next turn carries, as its own menu button (#264, #293): the level in force
-         is a setting like the model, so it opens its own picker — the switch, the levels this route
-         takes, and the row back to the file — instead of hiding behind the model list. -->
-    <span id="effortwrap">
-      <button id="effort" type="button" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}"
-              title="{{EFFORT_DETAIL}}" aria-expanded="false" aria-haspopup="menu"
-              aria-controls="effortmenu">effort {{EFFORT}}</button>
-      <div id="effortmenu" hidden role="menu" aria-label="effort">
-        <div id="effortlist"></div>
-        <div id="effortnote"></div>
-      </div>
-    </span>
     <!-- `#811`, `#1010`: the workspace pane's toggle, now the header's last control (`#2561`). It
          opens a pane, so it comes after the settings the row reports rather than between them, and
          it is drawn like the rail's toggle — a glyph in a drawn box — because that is how this row
@@ -1822,6 +1801,30 @@
     <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
          back down when they are not, and it says how much is waiting there. It hangs from this row
          (already `position:relative`) and stays out of flow. -->
+    <!-- `#2717`: the model and the effort are the most-changed two settings in the app, and this
+         is the row that already answers "what is this doing" — after `judged` and before the
+         shell. The pane hide rules hide `#statsrow`, so with the pills here they go with the pane.
+         Each wrapper is what its menu hangs from: the pill's own right edge, whatever follows. -->
+    <span id="modelwrap">
+      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
+              title="the model the next turn uses — click to switch">{{MODEL}}</button>
+      <div id="models" hidden role="menu" aria-label="model">
+        <div id="modellist"></div>
+        <div id="modelnote"></div>
+      </div>
+    </span>
+    <!-- The effort the next turn carries, as its own menu button (#264, #293): the level in force
+         is a setting like the model, so it opens its own picker — the switch, the levels this route
+         takes, and the row back to the file — instead of hiding behind the model list. -->
+    <span id="effortwrap">
+      <button id="effort" type="button" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}"
+              title="{{EFFORT_DETAIL}}" aria-expanded="false" aria-haspopup="menu"
+              aria-controls="effortmenu">effort {{EFFORT}}</button>
+      <div id="effortmenu" hidden role="menu" aria-label="effort">
+        <div id="effortlist"></div>
+        <div id="effortnote"></div>
+      </div>
+    </span>
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
     <!-- `#813`: the terminal's toggle, the row's last control (`#2561` moved the folder's up to
          the header, so this is the one glyph box left on the row). The two are the same kind of
@@ -9826,12 +9829,16 @@
     if (n.link) {
       // Where to go. A session opens its transcript; a cron job opens the cron pane; a path is
       // shown, not opened, because the page has no reader for one file.
+      // `#2716`: the target is the server's own `Link::target()`, sent as `link.target`. The
+      // variant field (`id` / `job` / `path`) is beside it, and read as a fallback so a server
+      // that predates the key still opens the session instead of fetching `/api/sessions/undefined`.
+      const target = n.link.target || n.link.id || n.link.job || n.link.path || '';
       const go = document.createElement('button');
       go.type = 'button';
       go.textContent = n.link.kind === 'session' ? 'open' : n.link.kind === 'cron' ? 'jobs' : n.link.kind;
-      go.title = n.link.kind + ' ' + n.link.target;
+      go.title = n.link.kind + ' ' + target;
       go.addEventListener('click', () => {
-        if (n.link.kind === 'session') openSession(n.link.target);
+        if (n.link.kind === 'session') openSession(target);
         else if (n.link.kind === 'cron') setView('cron');
       });
       meta.appendChild(go);
