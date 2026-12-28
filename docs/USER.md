@@ -2399,6 +2399,30 @@ refuses a target you have edited, naming the file — your edit is the one thing
 reconstruct. A plugin installs the same way and is **not** trusted by it: its tools still ask until
 `plugins.trust` names it.
 
+**Finding one without knowing its repository: a plugin index** (`#2713`). An index is one JSON file
+at a URL that lists plugins, their versions, and the Eclipse version each claims to work on. It is a
+**pointer list, not a marketplace and not a trust signal** — Eclipse checks the file's format and
+none of its claims, and `plugins.trust` decides what may run, exactly as before.
+
+```sh
+eclipse plugins index add https://example.org/eclipse/plugins.json   # read it and remember it
+eclipse plugins index list                                           # the URLs, and what each listed
+eclipse plugins search pdf                                           # name, title, description, author
+eclipse plugins install pdf-tools                                    # the recommended version
+eclipse plugins install pdf-tools@1.2.0                              # a pin
+eclipse plugins index remove https://example.org/eclipse/plugins.json # forget it; installed plugins stay
+```
+
+Each entry carries `name` (the directory name, so `[plugins] enabled` can name it), `versions` with
+a `version`, a `source` — the same `git:<url>@<ref>` string `plugins install` already takes, so
+nothing new is resolved — and optionally `api` and an `eclipse` range. A version whose `eclipse`
+claim this build does not satisfy is **refused**, not warned about; a range this build cannot read
+is a note and installs anyway. An index install records which index and which version in
+`state/installed.json`, so `plugins update` can say what is newer. A source that is a path or a
+`git:` string is never looked up in an index — those two forms work exactly as they always did. An
+index URL is read with `Reach::Anywhere`, the same rule `[update] releases` follows: pointing one at
+a mirror on your own LAN is your call, not a model's.
+
 A few rules the copy follows. An origin is `https://`, `ssh://` or `git@host:path` and nothing else:
 `http://`, `git://` and a `::` transport are refused, a ref beginning with `-` is refused because git
 would read it as an option rather than a branch, and a checkout that ships a symlink is refused by

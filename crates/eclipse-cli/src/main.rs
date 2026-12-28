@@ -592,15 +592,30 @@ enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Copy a plugin in from a directory or a git ref. Its tools still ask before they run
+    /// Copy a plugin in from a directory or a git ref, or by name from an index (`#2713`).
+    /// Its tools still ask before they run
     Install {
-        /// `git:github.com/user/repo@v1`, or a path to the plugin directory
+        /// `git:github.com/user/repo@v1`, a path to the plugin directory, or a name an index
+        /// knows (`pdf-tools`, or `pdf-tools@1.2.0` to pin a version)
         source: String,
         /// Which directory inside the source is the plugin. Defaults to the source itself
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Find a plugin in the indexes this install reads
+    Search {
+        /// A word from a plugin's name, title, description or author. Empty lists every entry
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The index files this install reads, and what each answered last time
+    Index {
+        #[command(subcommand)]
+        action: PluginsIndexCmd,
     },
     /// Re-fetch an installed plugin at the ref it was installed at
     Update {
@@ -623,6 +638,25 @@ enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `eclipse plugins index add|list|remove` (`#2713`): the pointer list, not a marketplace.
+#[derive(Subcommand)]
+enum PluginsIndexCmd {
+    /// Read one index file at a URL and remember it
+    Add {
+        /// The URL of a plugin index JSON document
+        url: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The indexes this install reads, and what each listed last time
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget one index. Nothing already installed is touched
+    Remove { url: String },
 }
 
 // `Add` carries eleven optional flags and the rest carry a name; that is a subcommand enum doing its
@@ -4550,6 +4584,24 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
                 plugins_cli::install(&cfg, &style, source.clone(), name.as_deref(), *json)?;
+            }
+            PluginsCmd::Search { query, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::search(&cfg, &style, query, *json)?;
+            }
+            PluginsCmd::Index { action } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                match action {
+                    PluginsIndexCmd::Add { url, json } => {
+                        plugins_cli::index_add(&cfg, &style, url.clone(), *json).await?
+                    }
+                    PluginsIndexCmd::List { json } => plugins_cli::index_list(&cfg, &style, *json)?,
+                    PluginsIndexCmd::Remove { url } => {
+                        plugins_cli::index_remove(&cfg, &style, url)?
+                    }
+                }
             }
             PluginsCmd::Update { name, all, json } => {
                 let cfg = load_config(&cli)?;
