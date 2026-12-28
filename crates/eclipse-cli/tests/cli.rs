@@ -177,7 +177,10 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
     assert!(json_list.status.success(), "{json_list:?}");
     let listed: serde_json::Value = serde_json::from_str(&stdout(&json_list))
         .unwrap_or_else(|e| panic!("index list --json is not JSON ({e}): {json_list:?}"));
-    assert!(listed.is_array(), "index list --json stays a bare array: {listed}");
+    assert!(
+        listed.is_array(),
+        "index list --json stays a bare array: {listed}"
+    );
     assert!(
         String::from_utf8_lossy(&json_list.stderr).contains(warn),
         "index list --json warns on stderr: {json_list:?}"
