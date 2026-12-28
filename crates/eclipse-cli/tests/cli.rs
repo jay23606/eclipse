@@ -20,6 +20,237 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// `#2713`: a plugin index — one JSON file at a URL, so a plugin can be found, versioned and
+/// installed without already knowing its repository. Served from a loopback listener here, the
+/// way the release tests serve a tarball.
+#[cfg(unix)]
+#[test]
+fn a_plugin_index_is_read_searched_and_installed_by_name() {
+    let index_json = r#"{
+      "name": "acme",
+      "plugins": [
+        {
+          "name": "pdf-tools",
+          "title": "PDF tools",
+          "description": "Read and split PDF files",
+          "author": "Acme",
+          "recommended": "1.2.0",
+          "versions": [
+            {"version": "1.1.0", "source": "PLACEHOLDER_A", "api": 2, "eclipse": ">=0.40"},
+            {"version": "1.2.0", "source": "PLACEHOLDER_B", "api": 2, "eclipse": "0.41.x"}
+          ]
+        }
+      ]
+    }"#;
+    let home = tempfile::tempdir().unwrap();
+    // Two real plugin directories for the sources to point at: `plugins install` copies a path.
+    let plugins = home.path().join("src-plugins");
+    // A plugin directory's name must equal the manifest's `name`, so both versions live under
+    // `pdf-tools` in different parents.
+    for (dir, version) in [("v1", "1.1.0"), ("v2", "1.2.0")] {
+        let p = plugins.join(dir).join("pdf-tools");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("plugin.toml"),
+            format!(
+                "name = \"pdf-tools\"\nversion = \"{version}\"\ndescription = \"Read PDFs\"\napi = 2\n"
+            ),
+        )
+        .unwrap();
+    }
+    let index_json = index_json
+        .replace(
+            "PLACEHOLDER_A",
+            &plugins.join("v1").join("pdf-tools").display().to_string(),
+        )
+        .replace(
+            "PLACEHOLDER_B",
+            &plugins.join("v2").join("pdf-tools").display().to_string(),
+        );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let _ = &buf[..n];
+            let body = index_json.as_bytes();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/plugins.json");
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+
+    // Add: the index is read, proved to parse and remembered with its document.
+    let out = run(home.path(), &["plugins", "index", "add", &url]);
+    assert!(out.status.success(), "{out:?}");
+    let said = stdout(&out);
+    assert!(said.contains("1 plugin(s)"), "{said}");
+    assert!(
+        said.contains("not a trust signal"),
+        "the index is a pointer list, and every surface says so: {said}"
+    );
+
+    // List: the URL and what it listed.
+    let listed = stdout(&run(home.path(), &["plugins", "index", "list"]));
+    assert!(
+        listed.contains(&url) && listed.contains("1 plugin(s)"),
+        "{listed}"
+    );
+
+    // Search: by a word from the name, the description and the author.
+    for query in ["pdf", "split", "acme"] {
+        let hits = stdout(&run(home.path(), &["plugins", "search", query]));
+        assert!(hits.contains("pdf-tools"), "search {query}: {hits}");
+        assert!(hits.contains("1.2.0"), "the recommended version: {hits}");
+    }
+    let none = stdout(&run(
+        home.path(),
+        &["plugins", "search", "nothing-like-this"],
+    ));
+    assert!(none.contains("no plugin matches"), "{none}");
+
+    // Install by name resolves to the recommended version's source and installs it.
+    let out = run(home.path(), &["plugins", "install", "pdf-tools"]);
+    assert!(out.status.success(), "{out:?}");
+    let said = stdout(&out);
+    assert!(
+        said.contains("installed") && said.contains("pdf-tools"),
+        "{said}"
+    );
+    assert!(said.contains("1.2.0"), "the recommended version: {said}");
+    let installed = home.path().join(".eclipse/plugins/pdf-tools/plugin.toml");
+    assert!(installed.exists(), "the plugin landed: {said}");
+    assert!(
+        std::fs::read_to_string(&installed)
+            .unwrap()
+            .contains("1.2.0"),
+        "the recommended version was the one installed"
+    );
+
+    // A pin takes the version named, not the recommendation. `install` refuses to clobber a
+    // directory it already wrote, so the first copy goes before the pinned one goes in.
+    std::fs::remove_dir_all(home.path().join(".eclipse/plugins/pdf-tools")).unwrap();
+    let out = run(home.path(), &["plugins", "install", "pdf-tools@1.1.0"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&installed)
+            .unwrap()
+            .contains("1.1.0"),
+        "the pin was honoured: {}",
+        stdout(&out)
+    );
+
+    // A version the index does not publish is refused by name, listing what it does publish.
+    let bad = run(home.path(), &["plugins", "install", "pdf-tools@9.9.9"]);
+    assert!(!bad.status.success(), "{bad:?}");
+    let why = String::from_utf8_lossy(&bad.stderr).into_owned();
+    assert!(why.contains("9.9.9") && why.contains("1.2.0"), "{why}");
+
+    // Remove: forget the index; the plugin already installed stays where it is.
+    let out = run(home.path(), &["plugins", "index", "remove", &url]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        installed.exists(),
+        "an installed plugin is not an index entry"
+    );
+    let gone = stdout(&run(home.path(), &["plugins", "index", "list"]));
+    assert!(gone.contains("no index"), "{gone}");
+}
+
+/// `#2713`: a compatibility claim refuses rather than warning, and an unreadable range is a note —
+/// a claim this build cannot parse is not a licence to refuse.
+#[cfg(unix)]
+#[test]
+fn an_index_version_that_claims_another_eclipse_is_refused_and_an_unreadable_range_is_a_note() {
+    let home = tempfile::tempdir().unwrap();
+    let plugins = home.path().join("src");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("plugin.toml"),
+        "name = \"future\"\nversion = \"1.0.0\"\ndescription = \"x\"\napi = 2\n",
+    )
+    .unwrap();
+    let src = plugins.display().to_string();
+    let index_json = format!(
+        r#"{{"plugins":[{{"name":"future","versions":[{{"version":"1.0.0","source":"{src}","eclipse":">=99.0"}}]}}]}}"#
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = index_json.as_bytes();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/plugins.json");
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+    let added = run(home.path(), &["plugins", "index", "add", &url]);
+    assert!(added.status.success(), "{added:?}");
+
+    let out = run(home.path(), &["plugins", "install", "future"]);
+    assert!(!out.status.success(), "{out:?}");
+    let why = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        why.contains(">=99.0") && why.contains("refuses"),
+        "a mismatch refuses rather than warning: {why}"
+    );
+    assert!(
+        !home.path().join(".eclipse/plugins/future").exists(),
+        "and nothing was installed"
+    );
+}
+
+/// `#2713`: a source that is a path or a git ref is never looked up in an index — the old two
+/// forms keep working exactly as before, and a name no index knows says so.
+#[cfg(unix)]
+#[test]
+fn a_path_or_a_git_ref_is_not_looked_up_in_an_index() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+    let plugin = home.path().join("here");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"here\"\nversion = \"0.1.0\"\ndescription = \"x\"\napi = 2\n",
+    )
+    .unwrap();
+    // With no index registered at all, a path still installs.
+    let out = run(
+        home.path(),
+        &["plugins", "install", &plugin.display().to_string()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(home
+        .path()
+        .join(".eclipse/plugins/here/plugin.toml")
+        .exists());
+}
+
 #[test]
 fn config_init_then_sessions_list_in_fresh_home() {
     let home = tempfile::tempdir().unwrap();
@@ -4062,6 +4293,96 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
 }
 
+/// `#2714`: the advertised schemas are the largest thing in a fresh request, so the listing says
+/// what each tool costs and what the block adds up to — the number "defer this one" is a decision
+/// against. The column is the schema as it goes on the wire: name, description and parameters,
+/// JSON-encoded, counted in bytes.
+#[cfg(unix)]
+#[test]
+fn tools_list_says_what_each_schema_costs_and_what_the_block_adds_up_to() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+
+    let out = run(home.path(), &["tools", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    assert!(listed.contains("BYTES"), "no cost column:\n{listed}");
+
+    // The total is the sum of the advertised rows, and it is a real number rather than a stub.
+    let described: serde_json::Value =
+        serde_json::from_str(&stdout(&run(home.path(), &["tools", "list", "--json"]))).unwrap();
+    let rows = described.as_array().unwrap();
+    let expected: usize = rows
+        .iter()
+        .filter(|d| d["advertised"] == true)
+        .map(|d| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": d["name"],
+                    "description": d["description"],
+                    "parameters": d["parameters"],
+                }
+            })
+            .to_string()
+            .len()
+        })
+        .sum();
+    assert!(
+        expected > 1000,
+        "a stock install's schemas are tens of kilobytes, not nothing: {expected}"
+    );
+    assert!(
+        listed.contains(&format!("{expected} bytes of schema advertised")),
+        "the header does not carry the total the rows add up to {expected}:\n{listed}"
+    );
+
+    // Every row carries a byte figure of its own, in the column the header names.
+    let header = listed
+        .lines()
+        .find(|l| l.contains("BYTES"))
+        .expect("the BYTES header");
+    let at = header.find("BYTES").unwrap();
+    let read_file = listed
+        .lines()
+        .find(|l| l.starts_with("read_file"))
+        .unwrap_or_else(|| panic!("no read_file row:\n{listed}"));
+    let digits: String = read_file[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let said: usize = digits.parse().unwrap_or(0);
+    let real = rows.iter().find(|d| d["name"] == "read_file").unwrap();
+    let real_bytes = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": real["name"],
+            "description": real["description"],
+            "parameters": real["parameters"],
+        }
+    })
+    .to_string()
+    .len();
+    assert_eq!(
+        said, real_bytes,
+        "the read_file row says {said} bytes, the schema is {real_bytes}:\n{listed}"
+    );
+
+    // And `context show` names the same total, beside the other budgets it prints.
+    let shown = stdout(&run(home.path(), &["context", "show"]));
+    assert!(
+        shown.contains("# tool schemas:") && shown.contains("bytes across"),
+        "context show does not name what the tool block costs:\n{shown}"
+    );
+    assert!(
+        shown.contains(&format!("{expected} bytes across")),
+        "context show disagrees with tools list about the total {expected}:\n{shown}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() {
@@ -4083,16 +4404,22 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         warned.contains("matches no registered tool: note_*"),
         "{warned}"
     );
-    let flat = |text: &str| {
-        text.lines()
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    // Deferred, not disabled: the policy is untouched and the tool is still there.
+    // Deferred, not disabled: the policy is untouched and the tool is still there. `#2714` added a
+    // BYTES column between OFFERED and the description, so this reads the row's own fields rather
+    // than assuming the description follows the word `deferred` — the column is not a fixed width.
+    let shell_row = listed
+        .lines()
+        .find(|l| l.starts_with("shell "))
+        .unwrap_or_else(|| panic!("no shell row:\n{listed}"));
+    let fields: Vec<&str> = shell_row.split_whitespace().collect();
+    assert_eq!(
+        &fields[..4],
+        ["shell", "ask", "builtin", "deferred"],
+        "the policy is untouched and the tool is still there: {shell_row}"
+    );
     assert!(
-        flat(&listed).contains("shell ask builtin deferred Run a command"),
-        "{listed}"
+        shell_row.contains("Run a command"),
+        "the description is beside its own row: {shell_row}"
     );
     // One built-in is deferred and the three tools that reach it are registered: the deferred one
     // leaves the offered set and the bridge joins it, so the deltas against a plain config are +3

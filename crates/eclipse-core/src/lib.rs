@@ -52,6 +52,7 @@ pub mod palette;
 pub mod panel;
 pub mod paste;
 pub mod plans;
+pub mod plugin_index;
 pub mod plugins;
 pub mod present;
 pub mod problems;

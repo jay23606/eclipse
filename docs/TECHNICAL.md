@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.41.4`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.41.5`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -77,6 +77,7 @@ never learns exists.
 | `redact` | The secret scanner `redact-secrets` calls: `redact(&str, allow) -> Redacted` over hand-written matchers, no regex engine. Pure and allocation-light; knows nothing about hooks or config. |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
+| `plugin_index` | `#2713`: one JSON file at a URL naming installable plugins and their versions, so a plugin can be found without already knowing its repository. `Index::parse` checks the format and none of the claims; `Entry::recommended`/`pinned` resolve a bare name or a pin; `version_gt`/`satisfies` compare dotted versions and an `eclipse` range; `Sources` is the URL list plus each document as it last answered (`state/plugin-indexes.json`); `fetch` is the one HTTP call, `Reach::Anywhere` because the operator wrote the URL. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered, the request settings (model, temperature, cap, whether the backend takes tools and which `tool_choice` it would send) or the turn count — fails the run with the effect named. A cassette written before the settings field existed replays on messages and tools alone (`#2334`). A recording also refuses a request patch (`#2191`): a cassette has no slot for one, so a patched turn would replay as an unpatched request and answer with a reply only the patch produced. |
@@ -5053,6 +5054,30 @@ on the other side: `doctor`'s `tools` check builds the same registry through
 other than the built-ins adds more than 4000 chars or the total passes twenty tools — the built-ins
 are the baseline this build is designed around, so a stock install prints the number as an `ok` and
 nothing else.
+
+**A `defer-heavy` set, and why it is two lists and not one** (`#2714`). The schema block is the
+largest thing in a fresh request — 7.67x the whole system prompt on a stock install (22 tools,
+29,900 bytes on the wire against 3,896 chars of prompt) — and `eclipse tools list` now prints a
+`BYTES` column so "defer this one" is a decision a person can make instead of a guess.
+`eclipse context show` prints the total. What that column buys is a list you paste into
+`[tools] deferred`; what it must **not** be is one list, because a stock install does not have most
+of the tools a loaded box does — measured on an empty `ECLIPSE_HOME`, 15 of the author's 24 heavy
+tools are absent.
+
+- **Stock list** (present in every install; 7 tools, measured −14,240 of 31,220 bytes = −45.6%
+  before the three deferral tools' own 1,814 bytes, −39.8% after):
+  `cronjob_manage`, `flares`, `docs`, `session_search`, `skill_manage`, `script`, `plan`.
+- **Plugin list** (added only where the plugin is installed): `generate_music`, `generate_video`,
+  `generate_image`, `speak`, the five `browser_*`, the three `worker_*`, `transcribe`,
+  `transcribe_file`, `audio_understand`.
+
+The per-turn tools stay advertised: `read_file`, `shell`, `write_file`, `patch`, `search_files`,
+`execute_code`, `fetch`, `memory`, `skill_view`, `skill_search`, `view_image`, `diagnostics`,
+`process`, plus `web_search` where a plugin provides it, and the three deferral tools. A wrong
+defer costs one extra `tool_search` turn, which is why the starting set avoids what a working turn
+leans on. This is a **config list the operator edits, never a forced default**: a box whose plugin
+lane *is* the work must not have `generate_video` hidden, and deferring touches no part of the
+trust model — `tools.rs::defer` sets `deferred = true` on an entry that keeps everything else.
 
 `tool_call` dispatches through `ToolRegistry::dispatch_scoped`, the same funnel the loop uses:
 `disabled`, `deny`, `before_tool` hooks, the approval prompt on the *inner* tool's

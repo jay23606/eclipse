@@ -1070,8 +1070,9 @@ fn an_upgrade_runs_the_migration_through_the_binary_it_just_installed() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap_or_default().trim(),
-        "config migrate\nconfig docs",
-        "the prefix binary catches the file up and writes the manual (`#602`)"
+        "config migrate\nconfig docs\ndoctor --json --offline",
+        "the prefix binary catches the file up, writes the manual (`#602`) and answers for the \
+         health of the install it just produced (`#2715`)"
     );
     // And what it reported reaches the person running the upgrade.
     let shown = text(&out.stdout);
@@ -1134,8 +1135,9 @@ fn an_upgrade_with_nothing_to_install_still_migrates_the_config() {
     assert!(text(&out.stdout).contains("already up to date"), "{out:?}");
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap_or_default().trim(),
-        "config migrate\nconfig docs",
-        "the config catches up and the manual is refreshed, the same as the release channel does"
+        "config migrate\nconfig docs\ndoctor --json --offline",
+        "the config catches up, the manual is refreshed and `doctor` reports on the install — the \
+         same as the release channel does (`#2715`)"
     );
 
     // And `--check` asks without touching anything.

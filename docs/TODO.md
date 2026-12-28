@@ -17,6 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.5**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A feature release: the markdown parser
+  gained GFM tables, nested list depth, escapes and an emphasis pass (`#2718`–`#2725`); the
+  dashboard's notice button opened its session again (`#2716`) and the model/effort pills came
+  back to the controls row (`#2717`); an upgrade now asks `doctor` about the install it produced
+  (`#2715`); `tools list` reports each schema's byte cost (`#2714`); and a plugin index adds
+  install by name (`#2713`). Config shape unchanged: **39**.
 - **0.41.4**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair release: opening a session that
   had written files took seconds, from the dashboard and the Android app alike, because each stored
@@ -88,6 +95,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.5** | A feature release: the markdown parser four surfaces draw from gained GFM pipe tables (a row is held one line until the `|---|` under it settles it; `LineKind::Table { align, head }`), nested list depth (`LineKind::ListItem { depth }`), backslash escapes, and a real CommonMark emphasis pass with emphasis as a `Style` flag on the span rather than a `Kind` — so a link's label can be bold and the target beside it stays plain (`#2718`–`#2725`); the dashboard's notice button opens its session again (`link.target` on the wire) and the model and effort pills are back on the controls row (`#2716`, `#2717`); an upgrade runs `doctor --offline` through the new binary after the swap and raises an `upgrade:<version>:doctor` notice (`#2715`); `eclipse tools list` reports each schema's byte cost and `docs/TECHNICAL.md` carries the measured `defer-heavy` sets (`#2714`); and a plugin index — one JSON file at a URL — adds `plugins index add\|list\|remove`, `plugins search` and `plugins install <name>[@<pin>]` (`#2713`) — config shape does not move (**39**) |
 | **0.41.4** | A repair release: a session that had written files took seconds to open, from the dashboard and the Android app alike. Each stored `write_file` row re-derived its diff on every read through `Checkpoints::before_write`, which ran a `git diff` over the whole snapshot through an index created per call and deleted after it — 4.7 s per row on a 31,801-file project; and it diffed the file *as it is now*, so one later write to the same path rewrote every earlier row's diff for that path (29 of 102 sessions in the live store write a path more than once). A `tool_changes` table now keeps each call's rows beside the verdict, written by the runtime on the live and the resumed path, and `Checkpoints::diff` seeds its index with the one path asked about instead of the whole tree (`#2709`) — config shape does not move (**39**) |
 | **0.41.3** | A repair release with one addition: the notices feed — what this install has to tell you without being asked. `eclipse_core::notice` is the rule, free of the store: a `Notice` is a severity, a source (`cron`, `turn`, a plugin), a title, a body and a link to where it points, deduplicated by id — a job failing every five minutes is one row with `×N`, not N rows — with the read state on the row so a finished job counts as unread like a failed one and the badge can reach zero; producers write at the turn settle point and the cron tick, `/api/notices` is the feed and `POST /api/notices/ack` the one write, the dashboard's Notices dock button carries the count, `eclipse notices` prints it and the terminal's read-out carries `· ⚠ N notices` (`#2705`) — config shape does not move (**39**) |
 | **0.41.2** | A repair release: how a turn ended is recorded with the session rather than re-derived per front. `eclipse_core::verdict` turns the run's own ending plus the transcript's newest row into one word — `answered`, `budget`, `stopped`, `interrupted` or `failed` — so a Stop pressed between steps and a turn that died holding an unanswered tool call are told apart; `sessions` gains a `last_verdict` column with its own migration, `/api/sessions` carries `verdict`, and the dashboard row, `eclipse sessions list` and the Android app all draw the same word, with an answered turn drawing nothing (`#2701`) — config shape does not move (**39**) |
@@ -144,6 +152,19 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.5 is released**: the markdown parser four surfaces draw from learned GFM tables, nested
+list depth, backslash escapes and a real emphasis pass (`#2718`–`#2725`); the dashboard's notice
+button opens its session again and the model and effort pills are back on the controls row
+(`#2716`, `#2717`); an upgrade asks `doctor` about the install it just produced and raises a notice
+when it finds something (`#2715`); `eclipse tools list` says what each schema costs in bytes and
+`docs/TECHNICAL.md` documents the measured `defer-heavy` sets (`#2714`); and a plugin index lets a
+plugin be found, searched and installed by name (`#2713`). Config shape does not move (**39**).
+
+Two things remain open and neither is started: the Android app has its own client-side markdown
+twin (`MdParse.kt`) that does not know tables, list depth or the emphasis flags yet, so it needs
+its own PR to stay in step with the Rust wire; and nothing checks that the four crates on crates.io
+match the newest tag, which last slipped for five releases.
 
 **0.41.4 is released**: a session that had written files opened in seconds instead of instantly —
 each stored `write_file` row re-ran a `git diff` over the whole snapshot to draw its diff, and drew

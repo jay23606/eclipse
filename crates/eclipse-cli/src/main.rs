@@ -592,15 +592,30 @@ enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Copy a plugin in from a directory or a git ref. Its tools still ask before they run
+    /// Copy a plugin in from a directory or a git ref, or by name from an index (`#2713`).
+    /// Its tools still ask before they run
     Install {
-        /// `git:github.com/user/repo@v1`, or a path to the plugin directory
+        /// `git:github.com/user/repo@v1`, a path to the plugin directory, or a name an index
+        /// knows (`pdf-tools`, or `pdf-tools@1.2.0` to pin a version)
         source: String,
         /// Which directory inside the source is the plugin. Defaults to the source itself
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Find a plugin in the indexes this install reads
+    Search {
+        /// A word from a plugin's name, title, description or author. Empty lists every entry
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The index files this install reads, and what each answered last time
+    Index {
+        #[command(subcommand)]
+        action: PluginsIndexCmd,
     },
     /// Re-fetch an installed plugin at the ref it was installed at
     Update {
@@ -623,6 +638,25 @@ enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `eclipse plugins index add|list|remove` (`#2713`): the pointer list, not a marketplace.
+#[derive(Subcommand)]
+enum PluginsIndexCmd {
+    /// Read one index file at a URL and remember it
+    Add {
+        /// The URL of a plugin index JSON document
+        url: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The indexes this install reads, and what each listed last time
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget one index. Nothing already installed is touched
+    Remove { url: String },
 }
 
 // `Add` carries eleven optional flags and the rest carry a name; that is a subcommand enum doing its
@@ -2758,6 +2792,50 @@ fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<Strin
     (registry, problems)
 }
 
+/// `#2714`: what the whole advertised tool block costs on the wire, said for `context show`.
+///
+/// Built from the registry a run is built from, given the same environment, so the number is this
+/// box's and not a stock install's: a plugin that adds nineteen tools moves it, and an operator
+/// deciding what to defer needs their own figure.
+fn tool_schemas_total(cfg: &Config) -> String {
+    let (registry, _problems) = build_registry(cfg);
+    let described = registry.descriptors();
+    let advertised: Vec<_> = described.iter().filter(|d| d.advertised).collect();
+    let bytes: usize = advertised
+        .iter()
+        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
+        .sum();
+    let deferred = described.iter().filter(|d| d.deferred).count();
+    format!(
+        "{bytes} bytes across {} advertised tool(s){}",
+        advertised.len(),
+        if deferred > 0 {
+            format!(", {deferred} deferred")
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// `#2714`: what one tool's schema costs on the wire, in bytes.
+///
+/// The same shape [`ToolSpec`](eclipse_core::tools::ToolSpec) serialises to — `type`, `function`
+/// with the name, the description and the parameters — so the column adds up to the block a
+/// request carries. `json!` and `to_string` are the wire's own encoding; an estimate in characters
+/// would be a different number from the one the model is charged.
+fn tool_schema_bytes(name: &str, description: &str, parameters: &serde_json::Value) -> usize {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+        }
+    })
+    .to_string()
+    .len()
+}
+
 fn print_tools(cfg: &Config, style: &Style, json: bool) {
     let (registry, problems) = build_registry(cfg);
     let described = registry.descriptors();
@@ -2776,11 +2854,26 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         style.dim("profile:"),
         style.cyan(cfg.profile_name())
     );
+    // `#2714`: the advertised schemas are the largest thing in a fresh request — 7.7x the system
+    // prompt on a stock install — so the listing says what each one costs. The number is the
+    // schema as it goes on the wire: the name, the description and the parameters, `json!`-ed and
+    // counted in bytes, so "defer this one" is a decision and not a guess.
+    let costs: Vec<usize> = described
+        .iter()
+        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
+        .collect();
+    let advertised_bytes: usize = described
+        .iter()
+        .zip(&costs)
+        .filter(|(d, _)| d.advertised)
+        .map(|(_, bytes)| *bytes)
+        .sum();
     println!(
-        "{} {} tools, {} offered to the model",
+        "{} {} tools, {} offered to the model, {} bytes of schema advertised",
         style.dim("registry:"),
         described.len(),
-        described.iter().filter(|d| d.advertised).count()
+        described.iter().filter(|d| d.advertised).count(),
+        advertised_bytes
     );
     println!();
     // `#2277`: a name, a source label and a description are a plugin's words, so they are escaped
@@ -2800,9 +2893,10 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         .max()
         .unwrap_or(6);
     // Widest cell wins, so a long source name or "no (disabled)" cannot bend the columns.
-    let rows: Vec<(String, String, String, String, String)> = described
+    let rows: Vec<(String, String, String, String, String, String)> = described
         .iter()
-        .map(|d| {
+        .zip(&costs)
+        .map(|(d, bytes)| {
             let offered = if d.advertised {
                 "yes".to_string()
             } else if d.policy == Policy::Deny {
@@ -2819,6 +2913,7 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
                 format!("{:?}", d.policy).to_lowercase(),
                 sanitize(&d.source.label(), false),
                 offered,
+                bytes.to_string(),
                 sanitize(&first_line(&d.description), false),
             )
         })
@@ -2829,26 +2924,34 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         .chain(std::iter::once("OFFERED".len()))
         .max()
         .unwrap_or(7);
+    let bytes_width = rows
+        .iter()
+        .map(|r| cells(&r.4))
+        .chain(std::iter::once("BYTES".len()))
+        .max()
+        .unwrap_or(5);
     // Padded in cells, not `char`s: a tool or source whose name is wide would otherwise shift the
     // columns after it (`#1557`).
     println!(
         "{}",
         style.dim(&format!(
-            "{}  {}  {}  {}  {}",
+            "{}  {}  {}  {}  {}  {}",
             pad("NAME", width),
             pad("POLICY", 6),
             pad("SOURCE", source_width),
             pad("OFFERED", offered_width),
+            pad("BYTES", bytes_width),
             "DESCRIPTION"
         ))
     );
-    for (name, policy, source, offered, description) in &rows {
+    for (name, policy, source, offered, bytes, description) in &rows {
         println!(
-            "{}  {}  {}  {}  {}",
+            "{}  {}  {}  {}  {}  {}",
             pad(name, width),
             pad(policy, 6),
             pad(source, source_width),
             pad(offered, offered_width),
+            pad(bytes, bytes_width),
             description
         );
     }
@@ -4482,6 +4585,24 @@ async fn real_main() -> Result<()> {
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
                 plugins_cli::install(&cfg, &style, source.clone(), name.as_deref(), *json)?;
             }
+            PluginsCmd::Search { query, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::search(&cfg, &style, query, *json)?;
+            }
+            PluginsCmd::Index { action } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                match action {
+                    PluginsIndexCmd::Add { url, json } => {
+                        plugins_cli::index_add(&cfg, &style, url.clone(), *json).await?
+                    }
+                    PluginsIndexCmd::List { json } => plugins_cli::index_list(&cfg, &style, *json)?,
+                    PluginsIndexCmd::Remove { url } => {
+                        plugins_cli::index_remove(&cfg, &style, url)?
+                    }
+                }
+            }
             PluginsCmd::Update { name, all, json } => {
                 let cfg = load_config(&cli)?;
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -5722,6 +5843,11 @@ async fn real_main() -> Result<()> {
                 // is a number nobody checks, and the flat 900 is precisely the claim a llama.cpp
                 // lane with an mmproj projector falsifies.
                 println!("# picture: {}", picture_price_line(&cfg, &process_env));
+                // `#2714`: the tool schemas are the largest thing in a fresh request — larger than
+                // the whole system prompt — so the total is named here beside the other budgets.
+                // What each tool costs is a column of `tools list`; this is the number a person
+                // deciding whether to defer anything is actually weighing.
+                println!("# tool schemas: {}", tool_schemas_total(&cfg));
                 // `#2593`: the pass goes where `[provider] judge` names, else `aux`, else the
                 // route the run starts on — this line named `aux` and told a config with
                 // `judge = "ovms"` and no `aux` that the call went to the primary route.

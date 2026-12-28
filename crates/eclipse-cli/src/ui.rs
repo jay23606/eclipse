@@ -116,9 +116,16 @@ impl PrintState {
     fn close_line(&mut self, out: &mut dyn Write) {
         if !self.pending.is_empty() {
             let line = std::mem::take(&mut self.pending);
-            let _ = writeln!(out, "{}", self.md.line(&line));
+            for rendered in self.md.line(&line) {
+                let _ = writeln!(out, "{rendered}");
+            }
         } else if self.line_open {
             let _ = writeln!(out);
+        }
+        // A table's head row is held one line until the delimiter under it arrives (`#2718`); a
+        // line that ends the reply has nothing left to wait for.
+        if let Some(rendered) = self.md.flush() {
+            let _ = writeln!(out, "{rendered}");
         }
         self.line_open = false;
     }
@@ -183,8 +190,9 @@ impl EventPrinter {
                     state.pending.push_str(&text);
                     while let Some(nl) = state.pending.find('\n') {
                         let line: String = state.pending.drain(..=nl).collect();
-                        let rendered = state.md.line(line.trim_end_matches('\n'));
-                        let _ = writeln!(out, "{rendered}");
+                        for rendered in state.md.line(line.trim_end_matches('\n')) {
+                            let _ = writeln!(out, "{rendered}");
+                        }
                     }
                 } else {
                     let _ = write!(out, "{text}");
