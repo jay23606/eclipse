@@ -63,23 +63,27 @@ impl Lang {
     }
 }
 
-/// What a span of a line is: prose emphasis, or a kind of code token.
+/// What a span of a line is: a kind of prose, or a kind of code token.
+///
+/// Emphasis is *not* one of these: a span can be bold and a link at once, or bold inside a link's
+/// label, and one kind cannot say two things (`#2719`, `#2721`). It rides in [`Span::style`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Text drawn as written.
     Plain,
-    Strong,
-    Em,
     /// An inline `` `code` `` span, and — inside a fence — nothing: fenced text is [`Kind::Plain`]
     /// until a token table claims part of it.
     Code,
     Link,
+    /// The ` (target)` a link carries after its label: a target is not emphasis and is not bolded
+    /// with the label it belongs to (`#2721`).
+    Url,
     /// The `[image: alt]` a picture's markdown collapses to.
     Image,
     /// A list's bullet.
     Bullet,
-    /// A block quote's bar.
+    /// A block quote's bar, and the indent a nested list item is drawn at.
     Bar,
     Keyword,
     Str,
@@ -89,18 +93,40 @@ pub enum Kind {
     Type,
 }
 
+/// The emphasis a span carries, as flags a surface combines with its kind (`#2719`, `#2721`).
+///
+/// Plain text has none, and the JSON keeps the old shape for it: a `Style` that says nothing
+/// serialises to nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Style {
+    #[serde(default)]
+    pub strong: bool,
+    #[serde(default)]
+    pub em: bool,
+}
+
+impl Style {
+    /// Nothing at all — the style most spans have.
+    pub fn is_plain(&self) -> bool {
+        !self.strong && !self.em
+    }
+}
+
 /// One run of a line and what it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub text: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Style::is_plain")]
+    pub style: Style,
 }
 
 impl Span {
-    fn new(text: impl Into<String>, kind: Kind) -> Span {
+    pub fn new(text: impl Into<String>, kind: Kind) -> Span {
         Span {
             text: text.into(),
             kind,
+            style: Style::default(),
         }
     }
 }
@@ -119,9 +145,29 @@ pub enum LineKind {
     Code,
     /// The closing line of a fence: a frame's bottom.
     FenceEnd,
+    /// One row of a GFM pipe table, with the alignment its columns asked for and whether it is the
+    /// header row. The cells are the spans, ` │ ` between them, so a surface that draws no colour
+    /// at all still reads a row. The delimiter line itself is not a line of its own: it is what
+    /// turned the row above it into a header, and a surface draws its rule from `head` (`#2718`).
+    Table { align: Vec<Align>, head: bool },
+    /// A list item, and how deep it is nested: `-` is 0, `  -` is 1, `    -` is 2 (`#2720`).
+    ListItem { depth: u8 },
+}
+
+/// How a table's column is meant to be read, from its `|---|` delimiter row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
 }
 
 /// One line of a parsed reply.
+///
+/// A `line` is not always one [`Line`]: a GFM table's header row is held back until the delimiter
+/// row under it arrives, so the parser answers a delimiter line with the header it had held
+/// (`#2718`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub kind: LineKind,
@@ -131,6 +177,12 @@ pub struct Line {
 impl Line {
     fn new(kind: LineKind, spans: Vec<Span>) -> Line {
         Line { kind, spans }
+    }
+
+    /// A line as prose, markers and all — what a held table candidate turns back into when the
+    /// delimiter row under it never came (`#2718`).
+    fn prose(text: &str) -> Line {
+        Line::new(LineKind::Body, inline(text))
     }
 
     /// The line's text with every marker removed — what a reader would see on a surface that
@@ -145,12 +197,19 @@ impl Line {
 pub struct Parser {
     /// Inside a fenced block opened with this character, this many times, in this language.
     fence: Option<(char, usize, Lang, String)>,
+    /// A pipe-table row waiting for the delimiter line under it, as the raw line it was
+    /// (`#2718`). One row, because only the first row of a table is ever in doubt.
+    held: Option<String>,
+    /// The alignments of the table being read, once its delimiter line has settled it.
+    align: Option<Vec<Align>>,
 }
 
 impl Parser {
-    /// Forget any open fence. Call between replies.
+    /// Forget any open fence, table or held row. Call between replies.
     pub fn reset(&mut self) {
         self.fence = None;
+        self.held = None;
+        self.align = None;
     }
 
     /// Whether a fence is still open — the state a surface needs when it stops mid-block.
@@ -158,29 +217,72 @@ impl Parser {
         self.fence.is_some()
     }
 
-    /// Parse one line (without its newline).
-    pub fn line(&mut self, line: &str) -> Line {
+    /// The row a table is holding back, still undecided: a surface that stops mid-reply should
+    /// draw it as prose (`#2718`), because no delimiter row arrived to say otherwise.
+    pub fn flush(&mut self) -> Option<Line> {
+        self.held.take().map(|l| Line::prose(&l))
+    }
+
+    /// Parse one line (without its newline), answering every line it settles.
+    ///
+    /// Two lines can come back: a held table candidate that turned out to be prose, and then this
+    /// line. And none can come back: a pipe row that may still become a table's header.
+    pub fn line(&mut self, line: &str) -> Vec<Line> {
         let trimmed = line.trim_start();
         if let Some((ch, len, lang, _)) = self.fence.clone() {
             let run = trimmed.chars().take_while(|&c| c == ch).count();
             if run >= len && trimmed[run * ch.len_utf8()..].trim().is_empty() {
                 self.fence = None;
-                return Line::new(LineKind::FenceEnd, Vec::new());
+                return vec![Line::new(LineKind::FenceEnd, Vec::new())];
             }
             if line.is_empty() {
-                return Line::new(LineKind::Code, Vec::new());
+                return vec![Line::new(LineKind::Code, Vec::new())];
             }
-            return Line::new(LineKind::Code, code_spans(lang, line));
+            return vec![Line::new(LineKind::Code, code_spans(lang, line))];
         }
+        // Inside a table every pipe row is a row, until one is not.
+        if let Some(align) = self.align.clone() {
+            match table_row(line) {
+                Some(cells) => {
+                    return vec![Line::new(
+                        LineKind::Table { align, head: false },
+                        table_spans(&cells),
+                    )]
+                }
+                None => self.align = None,
+            }
+        }
+        // The held row is a header only when this line is its delimiter row.
+        if let Some(held) = self.held.clone() {
+            if let Some(align) = table_delimiter(line, table_row(&held).map_or(0, |c| c.len())) {
+                self.held = None;
+                self.align = Some(align.clone());
+                let cells = table_row(&held).unwrap_or_default();
+                return vec![Line::new(
+                    LineKind::Table { align, head: true },
+                    table_spans(&cells),
+                )];
+            }
+        }
+        if let Some(cells) = table_row(line) {
+            // Hold it: this line is a table's header or it is prose, and only the next line knows.
+            let mut out = self.flush().into_iter().collect::<Vec<_>>();
+            self.held = Some(line.to_string());
+            let _ = cells;
+            return out.drain(..).collect();
+        }
+        let mut out: Vec<Line> = self.flush().into_iter().collect();
         if let Some((ch, len, info)) = fence_open(trimmed) {
             let lang = Lang::of(&info);
             self.fence = Some((ch, len, lang, info.clone()));
-            return Line::new(LineKind::Fence { lang, info }, Vec::new());
+            out.push(Line::new(LineKind::Fence { lang, info }, Vec::new()));
+            return out;
         }
         if let Some((level, text)) = header(line) {
             // A heading's own markers are still markers: `## **bold**` is a bold heading, not a
             // heading with two asterisks in it.
-            return Line::new(LineKind::Heading(level), inline(text));
+            out.push(Line::new(LineKind::Heading(level), inline(text)));
+            return out;
         }
         if trimmed.starts_with('>') {
             let mut depth = 0u8;
@@ -191,30 +293,39 @@ impl Parser {
             }
             let mut spans = vec![Span::new("│ ".repeat(depth as usize), Kind::Bar)];
             spans.extend(inline(body));
-            return Line::new(LineKind::Body, spans);
+            out.push(Line::new(LineKind::Body, spans));
+            return out;
         }
         let indent = &line[..line.len() - trimmed.len()];
-        if let Some(item) = ["- ", "* ", "+ "]
-            .iter()
-            .find_map(|m| trimmed.strip_prefix(m))
-        {
+        if let Some(item) = list_marker(trimmed) {
+            // `#2720`: the indent is a depth, not four spaces of plain text — a surface can only
+            // draw a hierarchy if the parse says there is one. Two cells per level, the width a
+            // bullet and the space beside it already take.
+            let depth = (indent.chars().count() / 2).min(u8::MAX as usize) as u8;
             let mut spans = Vec::new();
-            if !indent.is_empty() {
-                spans.push(Span::new(indent, Kind::Plain));
+            if depth > 0 {
+                spans.push(Span::new("  ".repeat(depth as usize), Kind::Bar));
             }
             spans.push(Span::new("•", Kind::Bullet));
             spans.push(Span::new(" ", Kind::Plain));
             spans.extend(inline(item));
-            return Line::new(LineKind::Body, spans);
+            out.push(Line::new(LineKind::ListItem { depth }, spans));
+            return out;
         }
-        Line::new(LineKind::Body, inline(line))
+        out.push(Line::prose(line));
+        out
     }
 }
 
 /// Parse a whole reply, one entry per line, no trailing newline added.
 pub fn parse(text: &str) -> Vec<Line> {
     let mut parser = Parser::default();
-    text.split('\n').map(|l| parser.line(l)).collect()
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        out.extend(parser.line(line));
+    }
+    out.extend(parser.flush());
+    out
 }
 
 /// The lines of `text` that start at or after `from` characters and before `to`.
@@ -227,11 +338,109 @@ pub fn parse_range(text: &str, from: usize, to: usize) -> Vec<Line> {
     let mut out = Vec::new();
     let mut at = 0usize;
     for line in text.split('\n') {
-        let parsed = parser.line(line);
+        let settled = parser.line(line);
         if at >= from && at < to {
-            out.push(parsed);
+            out.extend(settled);
         }
         at += line.chars().count() + 1; // the newline that ended it
+    }
+    if at >= from && at < to {
+        out.extend(parser.flush());
+    }
+    out
+}
+
+/// A list marker at the head of an already-trimmed line, with the item's text after it.
+fn list_marker(trimmed: &str) -> Option<&str> {
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|m| trimmed.strip_prefix(m))
+}
+
+/// The cells of a GFM pipe-table row — what a surface that draws its own frame needs, and what
+/// `Parser::line` reads a table from (`#2718`).
+pub fn table_cells(line: &str) -> Option<Vec<String>> {
+    table_row(line)
+}
+
+/// The alignments a `|---|` delimiter row asks for, given the column count of the row above it.
+pub fn table_aligns(line: &str, columns: usize) -> Option<Vec<Align>> {
+    table_delimiter(line, columns)
+}
+
+/// The cells of a GFM pipe-table row, or `None` when the line has no pipe at all.
+///
+/// A `\|` inside a cell is a literal pipe, not a cell edge. The outer pipes are optional, which
+/// is what GFM says, so `a | b` and `| a | b |` are the same two cells.
+fn table_row(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !t.contains('|') {
+        return None;
+    }
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                cur.push('|');
+            }
+            '|' => cells.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur);
+    if t.starts_with('|') {
+        cells.remove(0);
+    }
+    if t.ends_with('|') && !cells.is_empty() {
+        cells.pop();
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    Some(cells.iter().map(|c| c.trim().to_string()).collect())
+}
+
+/// The alignments a `|---|:---:|---:|` delimiter row asks for, and only when it has exactly one
+/// entry per column of the row it sits under.
+fn table_delimiter(line: &str, columns: usize) -> Option<Vec<Align>> {
+    let t = line.trim();
+    if columns == 0 || !t.contains('-') {
+        return None;
+    }
+    let cells = table_row(t)?;
+    if cells.len() != columns {
+        return None;
+    }
+    let mut out = Vec::with_capacity(columns);
+    for cell in &cells {
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.chars().all(|c| c == '-') {
+            return None;
+        }
+        out.push(if left && right {
+            Align::Center
+        } else if right {
+            Align::Right
+        } else {
+            Align::Left
+        });
+    }
+    Some(out)
+}
+
+/// One table row's spans: the cells with a ` │ ` between them, each cell parsed as prose.
+fn table_spans(cells: &[String]) -> Vec<Span> {
+    let mut out = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            out.push(Span::new(" │ ", Kind::Bar));
+        }
+        out.extend(inline(cell));
     }
     out
 }
@@ -240,8 +449,32 @@ fn fence_open(trimmed: &str) -> Option<(char, usize, String)> {
     let ch = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = trimmed.chars().take_while(|&c| c == ch).count();
     let info = &trimmed[len..];
-    // "```code```" on one line is inline code, not a fence.
-    if len < 3 || (ch == '`' && info.contains('`')) {
+    if len < 3 {
+        return None;
+    }
+    // `#2725`: a run of the fence's own character in the info string is a closing run, which
+    // makes the whole line an inline code span and not a fence that never closes. A backtick
+    // fence could never carry one; a tilde fence could, and `~~~inline~~~` took the rest of the
+    // reply with it.
+    let closes_here = info.chars().any(|c| c == ch) && {
+        let mut rest = info.chars().peekable();
+        let mut found = false;
+        while let Some(c) = rest.next() {
+            if c != ch {
+                continue;
+            }
+            let mut run = 1;
+            while rest.next_if_eq(&ch).is_some() {
+                run += 1;
+            }
+            if run >= len {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if closes_here {
         return None;
     }
     let first = info.split_whitespace().next().unwrap_or("");
@@ -386,218 +619,418 @@ fn strip_one_space(code: &str) -> &str {
     }
 }
 
-/// A `*` run opens a span only when the character after it can begin one: CommonMark refuses
-/// `* text` and a run of three or more stars.
-fn opens(c: Option<&char>) -> bool {
-    c.is_some_and(|c| !c.is_whitespace() && *c != '*')
+/// A `*` run on a line: how many delimiters it has, whether it may open or close, and the matches
+/// the emphasis pass made against it (`#2723`).
+#[derive(Debug, Clone, Default)]
+struct Star {
+    len: usize,
+    can_open: bool,
+    can_close: bool,
+    /// Each delimiter the run spent opening: 1 is em, 2 is strong. A run of three spends both.
+    opens: Vec<u8>,
+    /// Each delimiter the run spent closing, in the same vocabulary.
+    closes: Vec<u8>,
 }
 
-/// Can the `*` at `j` close an emphasis run? The same test the scan used to apply, restated so it
-/// can be evaluated once per position instead of once per marker (#1057).
-fn is_em_closer(chars: &[char], j: usize) -> bool {
-    chars.get(j) == Some(&'*')
-        && chars.get(j + 1) != Some(&'*')
-        && chars[j - 1] != '*'
-        && !chars[j - 1].is_whitespace()
+impl Star {
+    fn opened(&self) -> usize {
+        self.opens.iter().map(|&n| usize::from(n)).sum()
+    }
+
+    fn closed(&self) -> usize {
+        self.closes.iter().map(|&n| usize::from(n)).sum()
+    }
+
+    /// How many of the run's asterisks are still literal text.
+    fn left(&self) -> usize {
+        self.len.saturating_sub(self.opened() + self.closed())
+    }
 }
 
-/// Can the `**` at `j` close a strong run?
-fn is_strong_closer(chars: &[char], j: usize) -> bool {
-    chars.get(j) == Some(&'*') && chars.get(j + 1) == Some(&'*') && !chars[j - 1].is_whitespace()
-}
-
-/// The closer tables one line's inline scan needs, built once and shared by every nested span.
+/// One piece of a line's inline parse, before the emphasis runs are paired up.
 ///
-/// `em`/`strong` index the first legal closer at or after each position; `brackets`/`parens` the
-/// matching closer of every `[` and `(`; `ticks` the start of every backtick run by its length. A
-/// nested span used to rebuild all of them over its own substring, so a line nested a thousand
-/// deep rebuilt a thousand tables (`#1997`).
+/// The flat form is what makes `***x***` and `**a *b***` come out right (`#2723`): a run of
+/// asterisks is a thing the emphasis pass can spend one delimiter at a time, which a nested
+/// "find the matching closer" scan cannot do. It is also what lets a link's label and a link's
+/// target carry different styles (`#2719`, `#2721`).
+enum Atom {
+    /// Text whose kind is already settled: a literal character, a code span.
+    Lit { text: String, kind: Kind },
+    /// A link's or picture's label, parsed on its own so `[**bold**](url)` keeps its bold.
+    Label { spans: Vec<Span>, kind: Kind },
+    /// The ` (target)` a link carries. Never emphasised: it is not part of the label (`#2721`).
+    Tail(String),
+    /// A run of `*` (`#2723`).
+    Star(Star),
+}
+
+/// The closer tables one line's inline scan needs, built once.
+///
+/// `brackets`/`parens` give the matching closer of every `[` and `(`; `ticks`/`tildes` the start of
+/// every run of backticks or tildes by its length. Emphasis needs no table any more: the runs are
+/// paired in one pass over the line (`#2723`).
 struct Tables {
-    em: Vec<usize>,
-    strong: Vec<usize>,
     brackets: Vec<usize>,
     parens: Vec<usize>,
     ticks: BTreeMap<usize, Vec<usize>>,
+    tildes: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Every run of `ch` on a line, indexed by the run's length (`#2100`).
+fn runs_of(chars: &[char], ch: char) -> BTreeMap<usize, Vec<usize>> {
+    let mut runs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    if !chars.contains(&ch) {
+        return runs;
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ch {
+            let start = i;
+            while i < chars.len() && chars[i] == ch {
+                i += 1;
+            }
+            runs.entry(i - start).or_default().push(start);
+        } else {
+            i += 1;
+        }
+    }
+    runs
 }
 
 impl Tables {
-    /// One right-to-left pass indexes the first legal closer at or after every position. Each `*`
-    /// used to scan to the end of the line for one, and in a line where no `*` can close (each is
-    /// preceded by a space) every marker rescanned the whole tail: 32 000 markers took 19 s, on the
-    /// UI thread of both front-ends (#1057). A lookup that fails is now O(1) and a line is O(n).
+    /// The two bracket tables cost two `usize` per character, and prose without a `[` is most of a
+    /// reply (#1403); a line with no backtick owes no run index either (#2100).
     fn of(chars: &[char]) -> Self {
-        let n = chars.len();
-        let mut em = vec![usize::MAX; n + 1];
-        let mut strong = vec![usize::MAX; n + 1];
-        for j in (1..n).rev() {
-            em[j] = if is_em_closer(chars, j) { j } else { em[j + 1] };
-            strong[j] = if is_strong_closer(chars, j) {
-                j
-            } else {
-                strong[j + 1]
-            };
-        }
-        // The same treatment for links, and only on a line that can hold one: the tables cost two
-        // `usize` per character, and prose without a `[` is most of a reply (#1403).
         let (brackets, parens) = if chars.contains(&'[') {
             closers(chars)
         } else {
             (Vec::new(), Vec::new())
         };
-        // `#2100`: a code span is closed by a run of exactly `n` backticks, and an unmatched run
-        // used to rescan to the end of the span looking for one — on a line of runs of distinct
-        // lengths that is `O(N·√N)`, while every other marker was indexed. One pass records where
-        // each run of a given length starts; only on a line that holds a backtick at all.
-        let ticks = if chars.contains(&'`') {
-            let mut ticks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            let mut i = 0;
-            while i < n {
-                if chars[i] == '`' {
-                    let start = i;
-                    while i < n && chars[i] == '`' {
-                        i += 1;
-                    }
-                    ticks.entry(i - start).or_default().push(start);
-                } else {
-                    i += 1;
-                }
-            }
-            ticks
-        } else {
-            BTreeMap::new()
-        };
         Self {
-            em,
-            strong,
             brackets,
             parens,
-            ticks,
+            ticks: runs_of(chars, '`'),
+            tildes: runs_of(chars, '~'),
         }
     }
 
-    /// The first run of exactly `n` backticks at or after `from`, ending at or before `to`.
+    /// The first run of exactly `n` `ch` at or after `from`, ending at or before `to`.
     ///
     /// The run has to fit inside the span: a closer past `to` belongs to an enclosing one.
-    fn backtick_closer(&self, from: usize, n: usize, to: usize) -> Option<usize> {
-        let starts = self.ticks.get(&n)?;
+    fn run_closer(
+        &self,
+        runs: &BTreeMap<usize, Vec<usize>>,
+        from: usize,
+        n: usize,
+        to: usize,
+    ) -> Option<usize> {
+        let starts = runs.get(&n)?;
         let at = starts.partition_point(|&start| start < from);
         starts.get(at).copied().filter(|&start| start + n <= to)
+    }
+
+    fn backtick_closer(&self, from: usize, n: usize, to: usize) -> Option<usize> {
+        self.run_closer(&self.ticks, from, n, to)
+    }
+
+    fn tilde_closer(&self, from: usize, n: usize, to: usize) -> Option<usize> {
+        self.run_closer(&self.tildes, from, n, to)
     }
 }
 
 /// The inline spans of one line of prose.
 ///
-/// `strong` and `em` are carried on the nested spans, not on a wrapper: a surface that draws
-/// bold-inside-italic chooses how to combine them, and a line-oriented renderer never has to
-/// reopen a style.
+/// Emphasis is a [`Style`] on a span and never a [`Kind`]: `**bold**` inside a link's label has to
+/// be a bold link, and one enum cannot say two things (`#2719`).
 fn inline(s: &str) -> Vec<Span> {
     let chars: Vec<char> = s.chars().collect();
     let tables = Tables::of(&chars);
+    let mut atoms = atoms_of(&chars, 0, chars.len(), &tables);
+    pair_emphasis(&mut atoms);
     let mut out: Vec<Span> = Vec::new();
-    let to = chars.len();
-    scan(&chars, 0, to, &tables, &mut out);
+    emit(&atoms, &mut out);
     merge(out)
 }
 
-/// The inline spans of `chars[from..to]`, read against the whole line's [`Tables`].
+/// Which characters of `chars[from..to]` a backslash made literal (`#2724`).
 ///
-/// A nested span is a range of the same character vector, not a copied substring: the markers
-/// inside it close on positions the top-level pass already indexed.
-fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<Span>) {
+/// Both the backslash and the character it escapes are marked: the pair is one piece of plain text
+/// as far as the emphasis pass is concerned.
+fn escaped_mask(chars: &[char], from: usize, to: usize) -> Vec<bool> {
+    let mut escaped = vec![false; chars.len()];
     let mut i = from;
+    while i < to {
+        if chars[i] == '\\' && i + 1 < to && chars[i + 1].is_ascii_punctuation() {
+            escaped[i] = true;
+            escaped[i + 1] = true;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    escaped
+}
+
+/// Split `chars[from..to]` into the pieces the emphasis pass works on.
+///
+/// A code span, a `\`-escaped character and a link's target are consumed whole here, which is what
+/// keeps `*` inside them from ever becoming a delimiter (`#2722`, `#2724`).
+fn atoms_of(chars: &[char], from: usize, to: usize, tables: &Tables) -> Vec<Atom> {
+    // `#2724`: which characters a `\` made literal. A `*` beside one of them is not a delimiter:
+    // `\**not bold\**` escapes both markers, and reading the escaped `*` as text beside the run
+    // would pair the two middle asterisks into emphasis the writer escaped away.
+    let escaped = escaped_mask(chars, from, to);
+    let mut out: Vec<Atom> = Vec::new();
     let mut plain = String::new();
     macro_rules! flush {
         () => {
             if !plain.is_empty() {
-                out.push(Span::new(std::mem::take(&mut plain), Kind::Plain));
+                out.push(Atom::Lit {
+                    text: std::mem::take(&mut plain),
+                    kind: Kind::Plain,
+                });
             }
         };
     }
+    let mut i = from;
     while i < to {
         let c = chars[i];
         match c {
-            '`' => {
-                let n = chars[i..to].iter().take_while(|&&c| c == '`').count();
-                if let Some(end) = tables.backtick_closer(i + n, n, to) {
-                    let code: String = chars[i + n..end].iter().collect();
-                    flush!();
-                    // CommonMark's rule, not a trim: one space comes off each end, and only when both
-                    // ends have one. `trim_matches` took every space, so `` ` a ` `` was drawn as `a`
-                    // and a span written to show padding lost it (#947).
-                    out.push(Span::new(strip_one_space(&code), Kind::Code));
-                    i = end + n;
-                    continue;
-                }
-                plain.push_str(&"`".repeat(n));
-                i += n;
-                continue;
+            // `#2724`: a backslash before ASCII punctuation is the character, not a marker.
+            '\\' if i + 1 < to && chars[i + 1].is_ascii_punctuation() => {
+                plain.push(chars[i + 1]);
+                i += 2;
             }
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                let start = i + 2;
-                // The opener is validated *before* the closer is looked up, and the closer comes
-                // from the index above instead of a scan. It has to fall inside this range: a
-                // closer past `to` belongs to an enclosing span, not to this one.
-                let closer = tables.strong.get(start + 1).copied().unwrap_or(usize::MAX);
-                if opens(chars.get(start)) && closer != usize::MAX && closer + 2 <= to {
-                    let j = closer;
-                    flush!();
-                    let at = out.len();
-                    scan(chars, start, j, tables, out);
-                    for span in &mut out[at..] {
-                        if span.kind == Kind::Plain {
-                            span.kind = Kind::Strong;
-                        }
+            '`' | '~' => {
+                let n = chars[i..to].iter().take_while(|&&x| x == c).count();
+                // `#2725`: a tilde run in prose is inline code only at three or more — `~~gone~~`
+                // is strikethrough that this parse leaves as written, and a fence is decided a line
+                // at a time in `Parser::line`, never here.
+                let closer = match c {
+                    '`' => tables.backtick_closer(i + n, n, to),
+                    _ if n >= 3 => tables.tilde_closer(i + n, n, to),
+                    _ => None,
+                };
+                match closer {
+                    Some(end) => {
+                        flush!();
+                        let code: String = chars[i + n..end].iter().collect();
+                        // CommonMark's rule, not a trim: one space comes off each end, and only
+                        // when both ends have one. `trim_matches` took every space, so `` ` a ` ``
+                        // was drawn as `a` and a span written to show padding lost it (#947).
+                        out.push(Atom::Lit {
+                            text: strip_one_space(&code).to_string(),
+                            kind: Kind::Code,
+                        });
+                        i = end + n;
                     }
-                    i = j + 2;
-                    continue;
+                    None => {
+                        plain.push_str(&c.to_string().repeat(n));
+                        i += n;
+                    }
                 }
             }
             '*' => {
-                let start = i + 1;
-                let closer = tables.em.get(start + 1).copied().unwrap_or(usize::MAX);
-                if opens(chars.get(start)) && closer != usize::MAX && closer < to {
-                    let j = closer;
-                    flush!();
-                    let at = out.len();
-                    scan(chars, start, j, tables, out);
-                    for span in &mut out[at..] {
-                        if span.kind == Kind::Plain {
-                            span.kind = Kind::Em;
-                        }
-                    }
-                    i = j + 1;
-                    continue;
-                }
+                let len = chars[i..to].iter().take_while(|&&x| x == '*').count();
+                // A `*` run opens only when what follows can begin text, and closes only when what
+                // precedes it is text: `2 * 3` and `a * b` stay literal.
+                let open_next = (i + len < to && !escaped[i + len]).then(|| chars[i + len]);
+                let prev = (i > from && !escaped[i - 1]).then(|| chars[i - 1]);
+                flush!();
+                out.push(Atom::Star(Star {
+                    len,
+                    can_open: open_next.is_some_and(|x| !x.is_whitespace()),
+                    can_close: prev.is_some_and(|x| !x.is_whitespace()),
+                    opens: Vec::new(),
+                    closes: Vec::new(),
+                }));
+                i += len;
             }
             '[' | '!' => {
                 let is_image = c == '!';
                 let open = if is_image { i + 1 } else { i };
-                if chars.get(open) == Some(&'[') {
-                    if let Some((text, url, next)) =
-                        parse_link(chars, open, &tables.brackets, &tables.parens, to)
-                    {
+                let link = (chars.get(open) == Some(&'['))
+                    .then(|| parse_link(chars, open, &tables.brackets, &tables.parens, to))
+                    .flatten();
+                match link {
+                    Some((text, url, next)) => {
                         flush!();
                         if is_image {
-                            out.push(Span::new(format!("[image: {text}]"), Kind::Image));
+                            out.push(Atom::Lit {
+                                text: "[image: ".to_string(),
+                                kind: Kind::Image,
+                            });
+                            out.push(Atom::Label {
+                                spans: inline(&text),
+                                kind: Kind::Image,
+                            });
+                            out.push(Atom::Lit {
+                                text: "]".to_string(),
+                                kind: Kind::Image,
+                            });
                         } else {
-                            out.push(Span::new(text, Kind::Link));
+                            out.push(Atom::Label {
+                                spans: inline(&text),
+                                kind: Kind::Link,
+                            });
                         }
-                        out.push(Span::new(format!(" ({url})"), Kind::Plain));
+                        out.push(Atom::Tail(format!(" ({url})")));
                         i = next;
-                        continue;
+                    }
+                    None => {
+                        plain.push(c);
+                        i += 1;
                     }
                 }
             }
-            _ => {}
+            _ => {
+                plain.push(c);
+                i += 1;
+            }
         }
-        plain.push(c);
-        i += 1;
     }
     flush!();
+    out
 }
 
-/// Join adjacent spans of the same kind, and drop the empty ones: a line of prose is one span,
-/// not one span per character, and a surface draws a run per span.
+/// Pair the line's `*` runs up — CommonMark's emphasis, on a flat list of runs (`#2723`).
+///
+/// Each closer takes the nearest opener it may match, one `*` or two at a time, which is what makes
+/// `**bold *and italic***` come out as bold and italic rather than as stray asterisks. The rule of
+/// three (a `***` run may not close a `***` run when both could do the other job) is what keeps
+/// `**a*b**` from eating its own middle.
+fn pair_emphasis(atoms: &mut [Atom]) {
+    let index: Vec<usize> = atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| matches!(a, Atom::Star(_)).then_some(i))
+        .collect();
+    let mut stars: Vec<Star> = index
+        .iter()
+        .map(|&i| match &atoms[i] {
+            Atom::Star(s) => s.clone(),
+            _ => Star::default(),
+        })
+        .collect();
+    // Where a search for an opener stops, by the class of closer asking. Without it a line of
+    // closers with nothing to close rescans the same empty range once per closer (`#1057`).
+    let mut bottom = [0usize; 6];
+    for ci in 0..stars.len() {
+        if !stars[ci].can_close {
+            continue;
+        }
+        loop {
+            let bucket = usize::from(stars[ci].can_open) * 3 + stars[ci].len % 3;
+            let mut found: Option<usize> = None;
+            for oi in (bottom[bucket]..ci).rev() {
+                if stars[oi].left() == 0 || !stars[oi].can_open {
+                    continue;
+                }
+                // A run that could itself open may not close with a run that could itself close
+                // when the two lengths add up to a multiple of three — the rule of three.
+                if (stars[oi].can_close || stars[ci].can_open)
+                    && (stars[oi].len + stars[ci].len) % 3 == 0
+                    && !(stars[oi].len % 3 == 0 && stars[ci].len % 3 == 0)
+                {
+                    continue;
+                }
+                found = Some(oi);
+                break;
+            }
+            let Some(oi) = found else {
+                bottom[bucket] = ci;
+                break;
+            };
+            let take: u8 = if stars[oi].left() >= 2 && stars[ci].left() >= 2 {
+                2
+            } else {
+                1
+            };
+            stars[oi].opens.push(take);
+            stars[ci].closes.push(take);
+            if stars[ci].left() == 0 {
+                break;
+            }
+        }
+    }
+    for (k, &i) in index.iter().enumerate() {
+        if let Atom::Star(s) = &mut atoms[i] {
+            *s = stars[k].clone();
+        }
+    }
+}
+
+/// Flatten the atoms into spans, applying the emphasis each `*` run opened and closed.
+fn emit(atoms: &[Atom], out: &mut Vec<Span>) {
+    let mut strong = 0usize;
+    let mut em = 0usize;
+    for atom in atoms {
+        let style = Style {
+            strong: strong > 0,
+            em: em > 0,
+        };
+        match atom {
+            Atom::Lit { text, kind } => {
+                if !text.is_empty() {
+                    out.push(Span {
+                        text: text.clone(),
+                        kind: *kind,
+                        style,
+                    });
+                }
+            }
+            Atom::Label { spans, kind } => {
+                for span in spans {
+                    out.push(Span {
+                        text: span.text.clone(),
+                        // A label's own decoration wins; plain words inside it are the link or
+                        // the picture they belong to (`#2719`).
+                        kind: if span.kind == Kind::Plain {
+                            *kind
+                        } else {
+                            span.kind
+                        },
+                        style: Style {
+                            strong: style.strong || span.style.strong,
+                            em: style.em || span.style.em,
+                        },
+                    });
+                }
+            }
+            // `#2721`: the target is not the label, and bolding the label must not bold it.
+            Atom::Tail(text) => out.push(Span {
+                text: text.clone(),
+                kind: Kind::Url,
+                style: Style::default(),
+            }),
+            Atom::Star(star) => {
+                for n in &star.closes {
+                    match n {
+                        1 => em = em.saturating_sub(1),
+                        _ => strong = strong.saturating_sub(1),
+                    }
+                }
+                let left = star.left();
+                if left > 0 {
+                    out.push(Span {
+                        text: "*".repeat(left),
+                        kind: Kind::Plain,
+                        style,
+                    });
+                }
+                for n in &star.opens {
+                    match n {
+                        1 => em += 1,
+                        _ => strong += 1,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Join adjacent spans of the same kind and style, and drop the empty ones: a line of prose is one
+/// span, not one span per character, and a surface draws a run per span.
 fn merge(spans: Vec<Span>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::with_capacity(spans.len());
     for span in spans {
@@ -605,7 +1038,9 @@ fn merge(spans: Vec<Span>) -> Vec<Span> {
             continue;
         }
         match out.last_mut() {
-            Some(last) if last.kind == span.kind => last.text.push_str(&span.text),
+            Some(last) if last.kind == span.kind && last.style == span.style => {
+                last.text.push_str(&span.text)
+            }
             _ => out.push(span),
         }
     }
@@ -894,6 +1329,19 @@ mod tests {
             .collect()
     }
 
+    /// The one line a piece of prose parses to.
+    ///
+    /// A `Parser::line` answers a *vec* since `#2718` — a held table candidate that turned out to
+    /// be prose comes back with the line that settled it — so a test about prose takes the single
+    /// line it expected and fails loudly on any other count.
+    fn one(line: &str) -> Line {
+        let mut parser = Parser::default();
+        let mut lines = parser.line(line);
+        lines.extend(parser.flush());
+        assert_eq!(lines.len(), 1, "{line:?} parsed to {} lines", lines.len());
+        lines.remove(0)
+    }
+
     #[test]
     fn a_line_of_unmatched_emphasis_markers_parses_in_linear_time() {
         // Every marker is followed by a word and preceded by a space, so none of them can close:
@@ -902,13 +1350,10 @@ mod tests {
         // back, and the bound keeps a regression from hanging the suite.
         let line: String = "*a ".repeat(20_000);
         let started = std::time::Instant::now();
-        let parsed = Parser::default().line(&line);
+        let parsed = one(&line);
         let elapsed = started.elapsed();
         assert!(
-            !parsed
-                .spans
-                .iter()
-                .any(|s| matches!(s.kind, Kind::Em | Kind::Strong)),
+            !parsed.spans.iter().any(|s| !s.style.is_plain()),
             "no marker had a closer, so none may become a span"
         );
         assert!(
@@ -925,33 +1370,27 @@ mod tests {
     #[test]
     fn headers_one_to_four_are_headers_and_five_is_prose() {
         for level in 1..=4u8 {
-            let line = Parser::default().line(&format!("{} Title", "#".repeat(level as usize)));
+            let line = one(&format!("{} Title", "#".repeat(level as usize)));
             assert_eq!(line.kind, LineKind::Heading(level));
             assert_eq!(line.text(), "Title");
         }
-        assert_eq!(Parser::default().line("##### small").kind, LineKind::Body);
-        assert_eq!(
-            Parser::default().line("    # indented code").kind,
-            LineKind::Body
-        );
+        assert_eq!(one("##### small").kind, LineKind::Body);
+        assert_eq!(one("    # indented code").kind, LineKind::Body);
     }
 
     #[test]
     fn inline_emphasis_and_code_become_spans() {
-        let line = Parser::default().line("a **b** c");
+        let line = one("a **b** c");
         assert_eq!(line.text(), "a b c");
+        assert!(line.spans.iter().any(|s| s.style.strong && s.text == "b"));
+
+        let line = one("a *b* c");
         assert!(line
             .spans
             .iter()
-            .any(|s| s.kind == Kind::Strong && s.text == "b"));
+            .any(|s| s.style.em && !s.style.strong && s.text == "b"));
 
-        let line = Parser::default().line("a *b* c");
-        assert!(line
-            .spans
-            .iter()
-            .any(|s| s.kind == Kind::Em && s.text == "b"));
-
-        let line = Parser::default().line("a `b*c*` d");
+        let line = one("a `b*c*` d");
         assert!(line
             .spans
             .iter()
@@ -964,16 +1403,16 @@ mod tests {
         // `**bold *both* bold**`: the inner words are emphasis, the outer ones strong. A surface
         // that draws only one of them still draws readable text, which is why the kinds are on
         // the spans and not on a wrapper.
-        let line = Parser::default().line("**bold *both* bold**");
+        let line = one("**bold *both* bold**");
         assert_eq!(line.text(), "bold both bold");
         assert!(line
             .spans
             .iter()
-            .any(|s| s.kind == Kind::Strong && s.text.contains("bold")));
+            .any(|s| s.style.strong && !s.style.em && s.text.contains("bold")));
         assert!(line
             .spans
             .iter()
-            .any(|s| s.kind == Kind::Em && s.text == "both"));
+            .any(|s| s.style.strong && s.style.em && s.text == "both"));
     }
 
     #[test]
@@ -985,43 +1424,43 @@ mod tests {
             "snake_case_name",
             "`open",
         ] {
-            assert_eq!(Parser::default().line(s).text(), s, "{s}");
+            assert_eq!(one(s).text(), s, "{s}");
         }
     }
 
     #[test]
     fn lists_get_a_bullet_span_and_keep_their_indent() {
         for marker in ["-", "*", "+"] {
-            let line = Parser::default().line(&format!("  {marker} item **x**"));
+            let line = one(&format!("  {marker} item **x**"));
             assert_eq!(line.text(), "  • item x");
             assert_eq!(line.spans[0].text, "  ");
             assert_eq!(line.spans[1].kind, Kind::Bullet);
         }
-        assert_eq!(Parser::default().line("-notalist").text(), "-notalist");
+        assert_eq!(one("-notalist").text(), "-notalist");
     }
 
     #[test]
     fn blockquotes_get_a_bar_span_per_level() {
-        let line = Parser::default().line(">> deep");
+        let line = one(">> deep");
         assert_eq!(line.text(), "│ │ deep");
         assert_eq!(line.spans[0].kind, Kind::Bar);
     }
 
     #[test]
     fn links_and_pictures_keep_their_url_and_say_what_they_are() {
-        let line = Parser::default().line("see [the docs](https://example.com/a_b) now");
+        let line = one("see [the docs](https://example.com/a_b) now");
         assert_eq!(line.text(), "see the docs (https://example.com/a_b) now");
         assert!(line
             .spans
             .iter()
             .any(|s| s.kind == Kind::Link && s.text == "the docs"));
 
-        let line = Parser::default().line("![logo](http://x/y.png)");
+        let line = one("![logo](http://x/y.png)");
         assert_eq!(line.text(), "[image: logo] (http://x/y.png)");
         assert!(line.spans.iter().any(|s| s.kind == Kind::Image));
 
-        assert_eq!(Parser::default().line("[no url]").text(), "[no url]");
-        assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+        assert_eq!(one("[no url]").text(), "[no url]");
+        assert_eq!(one("[a](b c)").text(), "[a](b c)");
     }
 
     /// `#1997`: CommonMark's target may carry a quoted title, and refusing every target with
@@ -1029,20 +1468,20 @@ mod tests {
     /// given, so the title goes and the link stays a link.
     #[test]
     fn a_link_with_a_title_renders_as_a_link() {
-        let line = Parser::default().line("see [the docs](https://example.com/a \"Docs\") now");
+        let line = one("see [the docs](https://example.com/a \"Docs\") now");
         assert_eq!(line.text(), "see the docs (https://example.com/a) now");
         assert!(line
             .spans
             .iter()
             .any(|s| s.kind == Kind::Link && s.text == "the docs"));
 
-        let line = Parser::default().line("![logo](http://x/y.png 'Logo')");
+        let line = one("![logo](http://x/y.png 'Logo')");
         assert_eq!(line.text(), "[image: logo] (http://x/y.png)");
         assert!(line.spans.iter().any(|s| s.kind == Kind::Image));
 
         // A second word that is not quoted is not a title, so the target still has whitespace in
         // it and there is no link to draw.
-        assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+        assert_eq!(one("[a](b c)").text(), "[a](b c)");
     }
 
     /// `#1997`: nested spans share the line's closer tables. Each recursion used to rebuild both
@@ -1061,13 +1500,10 @@ mod tests {
             line.push_str(if level % 2 == 0 { " a*" } else { " b**" });
         }
         let started = std::time::Instant::now();
-        let parsed = Parser::default().line(&line);
+        let parsed = one(&line);
         let elapsed = started.elapsed();
         assert!(
-            parsed
-                .spans
-                .iter()
-                .any(|s| matches!(s.kind, Kind::Em | Kind::Strong)),
+            parsed.spans.iter().any(|s| !s.style.is_plain()),
             "the alternating markers still form spans"
         );
         assert!(
@@ -1084,7 +1520,7 @@ mod tests {
     fn a_line_of_unmatched_brackets_parses_in_linear_time() {
         let line = "[".repeat(40_000);
         let started = std::time::Instant::now();
-        let parsed = Parser::default().line(&line);
+        let parsed = one(&line);
         let elapsed = started.elapsed();
         assert_eq!(parsed.text(), line);
         assert!(!parsed.spans.iter().any(|s| s.kind == Kind::Link));
@@ -1096,7 +1532,7 @@ mod tests {
         // The paren scan was the same bug: every `[a](` whose `(` never closes rescanned the tail.
         let line = "[a](".repeat(20_000);
         let started = std::time::Instant::now();
-        let parsed = Parser::default().line(&line);
+        let parsed = one(&line);
         let elapsed = started.elapsed();
         assert_eq!(parsed.text(), line);
         assert!(!parsed.spans.iter().any(|s| s.kind == Kind::Link));
@@ -1117,7 +1553,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("a");
         let started = std::time::Instant::now();
-        let parsed = Parser::default().line(&line);
+        let parsed = one(&line);
         let elapsed = started.elapsed();
         assert_eq!(parsed.text(), line, "every run stays literal text");
         assert!(
@@ -1145,7 +1581,7 @@ mod tests {
             "[x](java\u{1}script:alert(1))",
             "![x](javascript:alert(1))",
         ] {
-            let parsed = Parser::default().line(line);
+            let parsed = one(line);
             assert_eq!(parsed.text(), line, "a refused target stays as written");
             assert!(
                 !parsed
@@ -1168,7 +1604,7 @@ mod tests {
             ("[top](#section)", "top (#section)"),
             ("[proto](//example.com/x)", "proto (//example.com/x)"),
         ] {
-            let parsed = Parser::default().line(line);
+            let parsed = one(line);
             assert_eq!(parsed.text(), text);
             assert!(
                 parsed.spans.iter().any(|s| s.kind == Kind::Link),
@@ -1189,24 +1625,31 @@ mod tests {
             "[two](?q=a:b)",
             "[three](./notes?a=1:2#x)",
         ] {
-            let parsed = Parser::default().line(line);
+            let parsed = one(line);
             assert!(
                 parsed.spans.iter().any(|s| s.kind == Kind::Link),
                 "{line} lost its link to a colon that is not a scheme"
             );
         }
         // A real scheme is still a scheme, so the allow-list did not widen into "anything".
-        let parsed = Parser::default().line("[x](javascript:alert(1))");
+        let parsed = one("[x](javascript:alert(1))");
         assert!(
             !parsed.spans.iter().any(|s| s.kind == Kind::Link),
             "a refused scheme became a link"
         );
     }
 
+    /// The one line `p.line(...)` answered, for a line the parser settles in one go.
+    fn next(p: &mut Parser, line: &str) -> Line {
+        let lines = p.line(line);
+        assert_eq!(lines.len(), 1, "{line:?} settled {} lines", lines.len());
+        lines.into_iter().next().unwrap()
+    }
+
     #[test]
     fn a_fence_carries_its_language_and_closes_on_its_own_run() {
         let mut p = Parser::default();
-        let open = p.line("```rust");
+        let open = next(&mut p, "```rust");
         assert_eq!(
             open.kind,
             LineKind::Fence {
@@ -1215,15 +1658,15 @@ mod tests {
             }
         );
         assert!(p.in_fence());
-        assert_eq!(p.line("let x = 1;").kind, LineKind::Code);
-        assert_eq!(p.line("```").kind, LineKind::FenceEnd);
+        assert_eq!(next(&mut p, "let x = 1;").kind, LineKind::Code);
+        assert_eq!(next(&mut p, "```").kind, LineKind::FenceEnd);
         assert!(!p.in_fence());
 
         // A shorter run does not close a longer fence; four backticks close four.
         let mut p = Parser::default();
         p.line("````");
-        assert_eq!(p.line("```").kind, LineKind::Code);
-        assert_eq!(p.line("````").kind, LineKind::FenceEnd);
+        assert_eq!(next(&mut p, "```").kind, LineKind::Code);
+        assert_eq!(next(&mut p, "````").kind, LineKind::FenceEnd);
     }
 
     #[test]
@@ -1240,7 +1683,7 @@ mod tests {
         assert_eq!(lines[2].text(), "");
         assert_eq!(lines[3].text(), "# not a header");
         assert_eq!(lines[4].kind, LineKind::FenceEnd);
-        assert!(lines[5].spans.iter().any(|s| s.kind == Kind::Strong));
+        assert!(lines[5].spans.iter().any(|s| s.style.strong));
     }
 
     #[test]
@@ -1340,18 +1783,264 @@ mod tests {
     }
 
     #[test]
-    fn tables_and_strikethrough_pass_through_untouched() {
-        let lines = parse("| a | b |\n|---|---|\n~~gone~~");
-        assert_eq!(text_of(&lines), vec!["| a | b |", "|---|---|", "~~gone~~"]);
+    fn strikethrough_passes_through_untouched() {
+        let lines = parse("~~gone~~");
+        assert_eq!(text_of(&lines), vec!["~~gone~~"]);
+        assert!(lines[0].spans.iter().all(|s| s.style.is_plain()));
+    }
+
+    /// `#2718`: a GFM pipe table was raw text on every surface. The head row is held one line
+    /// until the delimiter under it says it is a table at all, and the rows are rows with a
+    /// ` │ ` between their cells.
+    #[test]
+    fn a_pipe_table_is_a_table_and_not_raw_pipes() {
+        let lines = parse(
+            "| | delegate | flares |\n|---|---|---|\n| **How many** | 1 child | N siblings |",
+        );
+        assert_eq!(
+            lines.len(),
+            2,
+            "the head and one body row: the delimiter is spent on the head"
+        );
+        assert_eq!(
+            lines[0].kind,
+            LineKind::Table {
+                align: vec![Align::Left, Align::Left, Align::Left],
+                head: true
+            }
+        );
+        assert_eq!(lines[0].text(), " │ delegate │ flares");
+        assert_eq!(
+            lines[1].kind,
+            LineKind::Table {
+                align: vec![Align::Left, Align::Left, Align::Left],
+                head: false
+            }
+        );
+        assert_eq!(lines[1].text(), "How many │ 1 child │ N siblings");
+        // The cell's own markdown still parses inside the cell.
+        assert!(lines[1]
+            .spans
+            .iter()
+            .any(|s| s.style.strong && s.text == "How many"));
+        assert!(lines.iter().all(|l| !l.text().contains("|---")));
+    }
+
+    /// `#2718`: the alignments are the delimiter row's, one per column.
+    #[test]
+    fn a_table_keeps_the_alignment_its_delimiter_row_asked_for() {
+        let lines = parse("| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |");
+        assert_eq!(
+            lines[0].kind,
+            LineKind::Table {
+                align: vec![Align::Left, Align::Center, Align::Right],
+                head: true
+            }
+        );
+    }
+
+    /// `#2718`: a pipe row with no delimiter row under it is prose, as it was before — a reply
+    /// with one stray `|` in it must not lose or reshape the line.
+    #[test]
+    fn a_pipe_row_with_no_delimiter_under_it_stays_prose() {
+        let lines = parse("| not a table |\nnor | this");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].kind, LineKind::Body);
+        assert_eq!(lines[0].text(), "| not a table |");
+        assert_eq!(lines[1].kind, LineKind::Body);
+        assert_eq!(text_of(&lines), vec!["| not a table |", "nor | this"]);
+
+        // A delimiter with the wrong number of columns settles nothing either.
+        let lines = parse("| a | b |\n|---|\n| 1 | 2 |");
+        assert!(lines
+            .iter()
+            .all(|l| !matches!(l.kind, LineKind::Table { .. })));
+        assert_eq!(text_of(&lines)[0], "| a | b |");
+
+        // A held row at the end of a reply is still printed.
+        let lines = parse("prose\n| last |");
+        assert_eq!(text_of(&lines), vec!["prose", "| last |"]);
+    }
+
+    /// `#2720`: a nested list item is a depth, not four spaces of plain text.
+    #[test]
+    fn a_nested_list_item_carries_its_depth() {
+        let lines = parse("- one\n  - two\n    - three\n- back");
+        let depths: Vec<u8> = lines
+            .iter()
+            .map(|l| match l.kind {
+                LineKind::ListItem { depth } => depth,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(depths, vec![0, 1, 2, 0]);
+        assert_eq!(lines[1].text(), "  • two");
+        assert_eq!(lines[2].text(), "    • three");
+        // The indent is a Bar, the way a blockquote's is: no surface draws it as plain spaces.
+        assert_eq!(lines[1].spans[0].kind, Kind::Bar);
+        assert_eq!(lines[1].spans[0].text, "  ");
+    }
+
+    /// `#2719`: emphasis *inside* a link's label is the label's, not two literal asterisks.
+    #[test]
+    fn emphasis_inside_a_link_label_is_the_label() {
+        let line = one("[**bold**](https://example.com)");
+        assert_eq!(line.text(), "bold (https://example.com)");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Link && s.style.strong && s.text == "bold"));
+        let url = line
+            .spans
+            .iter()
+            .find(|s| s.kind == Kind::Url)
+            .expect("the target");
+        assert_eq!(url.text, " (https://example.com)");
+        assert!(url.style.is_plain(), "the target is never emphasised");
+
+        // Italic in a label too, and a picture's alt text is drawn as it was.
+        let line = one("[*it*](https://example.com)");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Link && s.style.em));
+        let line = one("![**logo**](http://x/y.png)");
+        assert_eq!(line.text(), "[image: logo] (http://x/y.png)");
+    }
+
+    /// `#2721`: bolding a link makes the label bold, never the URL beside it.
+    #[test]
+    fn a_link_wrapped_in_emphasis_emphasises_the_label_and_not_the_target() {
+        let line = one("**[click here](https://example.com)**");
+        assert_eq!(line.text(), "click here (https://example.com)");
+        let link = line
+            .spans
+            .iter()
+            .find(|s| s.kind == Kind::Link)
+            .expect("a link");
+        assert_eq!(link.text, "click here");
+        assert!(link.style.strong, "the label is bold");
+        let url = line
+            .spans
+            .iter()
+            .find(|s| s.text.contains("https://example.com"))
+            .expect("the target");
+        assert!(!url.style.strong, "the target is not bold: {url:?}");
+        assert!(!url.style.em);
+
+        let line = one("*[click here](https://example.com)*");
+        let link = line.spans.iter().find(|s| s.kind == Kind::Link).unwrap();
+        assert!(link.style.em && !link.style.strong);
+    }
+
+    /// `#2722`: a `*` inside an inline code span is code, not an emphasis closer.
+    #[test]
+    fn an_asterisk_inside_a_code_span_does_not_close_emphasis() {
+        let line = one("*see `foo*bar` here*");
+        assert_eq!(line.text(), "see foo*bar here");
+        let code = line
+            .spans
+            .iter()
+            .find(|s| s.kind == Kind::Code)
+            .unwrap_or_else(|| panic!("no code span in {:?}", line.spans));
+        assert_eq!(
+            code.text, "foo*bar",
+            "the code span did not close at its own backtick"
+        );
+        // The whole sentence is italic, the code span inside it included — the way CommonMark
+        // reads it — and nothing stray was left as plain text.
+        assert!(line.spans.iter().all(|s| s.style.em), "{:?}", line.spans);
+
+        // A `**` inside a link's target does not destroy the link either.
+        let line = one("**[glob](https://example.com/a**b)**");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Link && s.text == "glob"));
+        assert!(
+            line.text().ends_with("(https://example.com/a**b)"),
+            "{}",
+            line.text()
+        );
+    }
+
+    /// `#2723`: a triple asterisk is strong and em together, and adjacent closers all spend.
+    #[test]
+    fn a_triple_asterisk_is_bold_italic_and_adjacent_closers_all_spend() {
+        let line = one("***bold italic***");
+        assert_eq!(line.text(), "bold italic");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.style.strong && s.style.em && s.text == "bold italic"));
+        assert!(line.spans.iter().all(|s| !s.text.contains('*')));
+
+        let line = one("**bold *and italic***");
+        assert_eq!(line.text(), "bold and italic");
+        assert!(line.spans.iter().any(|s| s.style.strong && s.style.em));
+        assert!(line.spans.iter().all(|s| !s.text.contains('*')));
+
+        let line = one("*italic **and bold***");
+        assert_eq!(line.text(), "italic and bold");
+        assert!(line.spans.iter().any(|s| s.style.strong && s.style.em));
+
+        // And a run of two still reads as bold, with neither asterisk left over.
+        let line = one("**bold**");
+        assert_eq!(line.text(), "bold");
+    }
+
+    /// `#2724`: a backslash before ASCII punctuation is the character, not a marker.
+    #[test]
+    fn a_backslash_escapes_markdown_punctuation() {
+        for (line, text) in [
+            (r"\*not italic\*", "*not italic*"),
+            (r"\**not bold\**", "**not bold**"),
+            (r"\`not code\`", "`not code`"),
+            (r"\[not link\](https://x)", "[not link](https://x)"),
+        ] {
+            let parsed = one(line);
+            assert_eq!(parsed.text(), text, "{line}");
+            assert!(
+                parsed
+                    .spans
+                    .iter()
+                    .all(|s| s.style.is_plain() && s.kind == Kind::Plain),
+                "{line} produced a decorated span: {:?}",
+                parsed.spans
+            );
+        }
+        // A backslash before a letter is a backslash: a Windows path is not an escape.
+        assert_eq!(one(r"C:\Users").text(), r"C:\Users");
+    }
+
+    /// `#2725`: `~~~inline~~~` on one line is an inline code span, not a fence that never closes.
+    #[test]
+    fn a_single_line_tilde_run_is_not_a_fence() {
+        let lines = parse("~~~inline~~~\nnext line");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].kind, LineKind::Body);
+        assert_eq!(lines[0].text(), "inline");
+        assert!(lines[0].spans.iter().any(|s| s.kind == Kind::Code));
+        assert_eq!(
+            lines[1].kind,
+            LineKind::Body,
+            "the next line is still prose"
+        );
+
+        // A real tilde fence, with no closer on its own line, still opens a block.
+        let mut p = Parser::default();
+        assert!(matches!(next(&mut p, "~~~").kind, LineKind::Fence { .. }));
+        assert_eq!(next(&mut p, "code").kind, LineKind::Code);
+        assert_eq!(next(&mut p, "~~~").kind, LineKind::FenceEnd);
     }
 
     #[test]
     fn multibyte_text_does_not_panic_or_split() {
-        let line = Parser::default().line("## Ünïcode **日本語**");
+        let line = one("## Ünïcode **日本語**");
         assert_eq!(line.kind, LineKind::Heading(2));
         assert_eq!(line.text(), "Ünïcode 日本語");
 
-        let line = Parser::default().line("日本語 *éé* — [é](http://é)");
+        let line = one("日本語 *éé* — [é](http://é)");
         assert_eq!(line.text(), "日本語 éé — é (http://é)");
 
         let lines = parse("```é\n日本\n```");
@@ -1361,7 +2050,7 @@ mod tests {
 
     #[test]
     fn a_line_is_merged_into_runs_not_characters() {
-        let line = Parser::default().line("plain words with no markers at all");
+        let line = one("plain words with no markers at all");
         assert_eq!(line.spans.len(), 1);
         assert_eq!(kinds(&[line])[0], vec![Kind::Plain]);
     }
