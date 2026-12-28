@@ -4173,12 +4173,6 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         warned.contains("matches no registered tool: note_*"),
         "{warned}"
     );
-    let flat = |text: &str| {
-        text.lines()
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     // Deferred, not disabled: the policy is untouched and the tool is still there. `#2714` added a
     // BYTES column between OFFERED and the description, so this reads the row's own fields rather
     // than assuming the description follows the word `deferred` — the column is not a fixed width.
