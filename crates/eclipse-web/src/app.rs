@@ -10284,6 +10284,9 @@ impl MdTurn {
     /// the unfinished line was painted already, so it must not ride into the next segment's first
     /// completed line. The fence state goes with it, because the page resets its own count too.
     fn seal(&mut self) {
+        // `#2718` comes with this for free: the reset drops a table head row the segment ended
+        // without settling. It was going to be prose, the page has already painted the live tail
+        // of it, and the `message` frame re-renders the whole reply with its own parse.
         self.parser.reset();
         self.pending.clear();
     }
@@ -10294,7 +10297,8 @@ impl MdTurn {
         let mut out = Vec::new();
         while let Some(nl) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=nl).collect();
-            out.push(self.parser.line(line.trim_end_matches('\n')));
+            // `#2718`: a table's head row is held one line until the delimiter under it arrives.
+            out.extend(self.parser.line(line.trim_end_matches('\n')));
         }
         out
     }
@@ -10588,6 +10592,47 @@ mod tests {
         assert!(
             st.take_maintenance(&token).is_none(),
             "a cancel is an answer, and an answer spends the card"
+        );
+    }
+
+    /// `#2718`, `#2720`, `#2719`: the page half of the markdown contract, asserted on the shipped
+    /// file the way the other page tests are. A table row is its own class with the head row
+    /// weighted, a nested list item is indented by the depth the parse named, and emphasis is a
+    /// flag on the span so a bold word inside a link label is bold *and* underlined.
+    #[test]
+    fn the_page_draws_a_table_a_nested_list_and_stacked_emphasis() {
+        assert!(
+            INDEX_HTML.contains("if (name === 'table')"),
+            "no table branch"
+        );
+        assert!(INDEX_HTML.contains("md-table-row"), "no table row class");
+        assert!(INDEX_HTML.contains("md-table-head"), "no head row rule");
+        assert!(
+            INDEX_HTML.contains("if (name === 'list_item')"),
+            "no list depth"
+        );
+        assert!(INDEX_HTML.contains("'md-li-' + Math.min(value || 0, 6)"));
+        assert!(INDEX_HTML.contains("if (style.strong) cls.push('md-strong')"));
+        assert!(INDEX_HTML.contains("if (style.em) cls.push('md-em')"));
+        // The classes stack, so the old one-class-per-span rule is gone.
+        assert!(!INDEX_HTML.contains("out.className = MD_CLASS[span.kind] || '';"));
+    }
+
+    /// `#2718`: the `md` frame carries a table as table lines, not as a line of raw pipes.
+    #[test]
+    fn an_md_frame_carries_a_table_as_table_lines() {
+        let mut turn = MdTurn::default();
+        let lines = turn.delta("| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let kinds: Vec<String> = lines
+            .iter()
+            .map(|l| serde_json::to_value(&l.kind).unwrap().to_string())
+            .collect();
+        assert_eq!(kinds.len(), 2, "head and one row: {kinds:?}");
+        assert!(kinds[0].contains("table") && kinds[0].contains("\"head\":true"));
+        assert!(kinds[1].contains("\"head\":false"));
+        assert!(
+            !lines.iter().any(|l| l.text().contains("|---")),
+            "the delimiter row is spent on the head, never drawn"
         );
     }
 

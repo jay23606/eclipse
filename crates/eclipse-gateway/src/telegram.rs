@@ -3619,6 +3619,7 @@ fn answer_messages(answer: &LaneAnswer) -> Vec<String> {
     match answer {
         LaneAnswer::Text(text) => {
             let shown = eclipse_core::deliver::strip(text);
+            let shown = tables_for_markdown(&shown);
             if shown.trim().is_empty() {
                 return Vec::new();
             }
@@ -3630,6 +3631,43 @@ fn answer_messages(answer: &LaneAnswer) -> Vec<String> {
         // A card is one message: its chunks would each need the buttons.
         LaneAnswer::Card { text, .. } => vec![clip_card(text, TELEGRAM_MAX_MESSAGE_CHARS)],
     }
+}
+
+/// `#2718`: a GFM pipe table, drawn in the markup Telegram's legacy `Markdown` mode can read.
+///
+/// That mode has no table syntax at all, so a table arrived as raw pipes and a `|---|---|` line.
+/// The cells are the reply's own words and the frame is ours, so the frame is drawn here: one
+/// bullet a row, the head row bold, the cells separated by a dot — and a surface that draws no
+/// table still reads every cell of it. A `| a | b |` with no delimiter row under it is prose and
+/// is left exactly as the model wrote it.
+fn tables_for_markdown(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let head = eclipse_core::md::table_cells(lines[i]);
+        let aligns = head.as_ref().and_then(|cells| {
+            lines
+                .get(i + 1)
+                .and_then(|delim| eclipse_core::md::table_aligns(delim, cells.len()))
+        });
+        let (Some(cells), Some(_)) = (head, aligns) else {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        };
+        // The delimiter itself is the rule, and legacy Markdown has no rule: spent, not printed.
+        out.push(format!("*{}*", cells.join(" · ")));
+        i += 2;
+        while i < lines.len() {
+            let Some(row) = eclipse_core::md::table_cells(lines[i]) else {
+                break;
+            };
+            out.push(format!("• {}", row.join(" · ")));
+            i += 1;
+        }
+    }
+    out.join("\n")
 }
 
 /// A card's text, clipped to `max` UTF-16 units with the size of the cut said in the body
@@ -13872,6 +13910,24 @@ mod tests {
         assert!(
             !block.contains('✔'),
             "a failed call is not drawn as a success: {block}"
+        );
+    }
+
+    /// `#2718`: legacy `Markdown` has no table syntax, so a GFM table arrived as raw pipes and a
+    /// `|---|---|` line. The frame is drawn here: a bold head row, a bullet a row, and the cells
+    /// the reply's own words. Something that only looks like a table is left as written.
+    #[test]
+    fn a_pipe_table_reaches_a_telegram_chat_as_a_table_and_not_as_raw_pipes() {
+        assert_eq!(
+            tables_for_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"),
+            "*a · b*\n• 1 · 2\n• 3 · 4"
+        );
+        // A table with no delimiter row under it is prose, sent exactly as the model wrote it.
+        assert_eq!(tables_for_markdown("| a | b |"), "| a | b |");
+        // Prose around a table keeps its own lines, in order.
+        assert_eq!(
+            tables_for_markdown("before\n| a |\n|---|\n| 1 |\nafter"),
+            "before\n*a*\n• 1\nafter"
         );
     }
 

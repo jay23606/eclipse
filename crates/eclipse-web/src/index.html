@@ -902,6 +902,14 @@
   .msg.md .md-h1 { font-size: 17px; font-weight: 600; color: var(--accent); }
   .msg.md .md-h2 { font-size: 15.5px; font-weight: 600; color: var(--accent); }
   .msg.md .md-h3, .msg.md .md-h4 { font-weight: 600; color: var(--fg); }
+  /* `#2718`: a table row is one line of cells; the head is heavier and the row under it has a rule. */
+  .msg.md .md-table-row { display: block; }
+  .msg.md .md-table-head { font-weight: 600; border-bottom: 1px solid var(--line); }
+  /* `#2720`: a nested list item is indented by its depth, drawn as the tree the parse named. */
+  .msg.md .md-li-1 { padding-left: 14px; }
+  .msg.md .md-li-2 { padding-left: 28px; }
+  .msg.md .md-li-3 { padding-left: 42px; }
+  .msg.md .md-li-4, .msg.md .md-li-5, .msg.md .md-li-6 { padding-left: 56px; }
   .md-code { margin: 8px 0 10px; border: 1px solid var(--line); border-radius: 5px;
     overflow: hidden; background: color-mix(in srgb, var(--panel) 70%, transparent); }
   .md-code .head { display: flex; align-items: center; gap: 10px; padding: 2px 8px;
@@ -3233,7 +3241,7 @@
   // only chooses colour and the frame; every colour below is a palette custom property.
   const MD_CLASS = {
     strong: 'md-strong', em: 'md-em', code: 'md-code-inline', link: 'md-link',
-    image: 'md-dim', bullet: 'md-bullet', bar: 'md-dim',
+    image: 'md-dim', bullet: 'md-bullet', bar: 'md-dim', url: 'md-dim',
     keyword: 'md-k-keyword', str: 'md-k-string', comment: 'md-k-comment',
     number: 'md-k-number', func: 'md-k-func', type: 'md-k-type'
   };
@@ -3252,10 +3260,18 @@
     return [name, kind[name]];
   }
 
+  // `#2719`, `#2721`: emphasis is a flag on the span, not a kind, so a bold link label is drawn
+  // bold *and* underlined. The classes stack; plain text with no emphasis is still a bare node.
   function mdSpan(span) {
-    if (!span.kind || span.kind === 'plain') return document.createTextNode(span.text);
+    const style = span.style || {};
+    const cls = [];
+    if (span.kind && span.kind !== 'plain') cls.push(MD_CLASS[span.kind] || '');
+    if (style.strong) cls.push('md-strong');
+    if (style.em) cls.push('md-em');
+    const classes = cls.filter(Boolean).join(' ');
+    if (!classes) return document.createTextNode(span.text);
     const out = document.createElement('span');
-    out.className = MD_CLASS[span.kind] || '';
+    out.className = classes;
     out.textContent = span.text;
     return out;
   }
@@ -3314,9 +3330,23 @@
       return;
     }
     if (name === 'fence_end') { st.pre = null; return; }
+    if (name === 'table') {
+      // `#2718`: a GFM pipe table, whose head row is bold and whose cells carry their own
+      // alignment from the delimiter row. The parse owns the rule, not this page.
+      const aligns = (value && value.align) || [];
+      const row = document.createElement('div');
+      row.className = 'md-line md-table-row' + (value && value.head ? ' md-table-head' : '');
+      for (const span of line.spans) row.appendChild(mdSpan(span));
+      if (aligns.length) row.dataset.align = aligns.join(',');
+      el.appendChild(row);
+      return;
+    }
     const row = document.createElement('div');
     row.className = 'md-line';
     if (name === 'heading') row.classList.add('md-h' + (value || 1));
+    // `#2720`: a nested list item says how deep it is; the parse put the indent in the spans as a
+    // `bar`, and the depth is what a pane can hang a real tree on.
+    if (name === 'list_item') row.classList.add('md-li', 'md-li-' + Math.min(value || 0, 6));
     for (const span of line.spans) row.appendChild(mdSpan(span));
     el.appendChild(row);
   }
