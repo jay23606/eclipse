@@ -6,6 +6,62 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.5] — 2026-12-28
+
+A feature release in four parts: the markdown parser every surface draws from learned tables,
+nested lists, escapes and a real emphasis pass; the dashboard's notice button opens its session
+again and its model and effort pills are back on the controls row; an upgrade now asks `doctor`
+about the install it just produced; and the tool-schema block finally says what it costs, with a
+plugin index to install a plugin by name. No config key moves, so the config shape does not move
+and this build ships **39**.
+
+### The markdown parser, one seam for four surfaces (`#2718`, `#2719`, `#2720`, `#2721`, `#2722`, `#2723`, `#2724`, `#2725`)
+
+GFM pipe tables are parsed: a `|` row is held one line until the `|---|---|` under it settles it, so
+a stray `| a | b |` with no delimiter is still prose, and `LineKind::Table { align, head }` carries
+the alignments the delimiter row asked for. Emphasis moved from a `Kind` to a `Style { strong, em }`
+flag on the span, so a link's label can be bold, the ` (target)` beside it stays plain, and
+`[**bold**](url)` is a bold link rather than two literal asterisks. A list item carries its depth
+(`LineKind::ListItem { depth }`) with the indent drawn as a `Bar`, the way a blockquote's is. Code
+spans and link targets are consumed whole before the emphasis pass, so a `*` inside either is never
+a delimiter; asterisk runs are paired by a CommonMark delimiter pass with the rule of three, which
+is what `***x***` and `**a *b***` were getting wrong; a backslash before ASCII punctuation is the
+character and not a marker; and a fence opener whose own character appears again on the line is
+that line's inline code, not a fence that never closes. The CLI and TUI draw the new kinds through
+the one palette, the dashboard draws a table row, a list depth and stacked emphasis classes, and
+Telegram — whose legacy `Markdown` has no table syntax at all — gets a bold head row and a bullet a
+row instead of raw pipes.
+
+### The dashboard's notice button, and where the model and effort pills live (`#2716`, `#2717`)
+
+`notice_json` passed `link` through as the serialised enum, `{"kind":"session","id":"…"}` — the
+variant's own field name — which the page read as `link.target`, got `undefined`, and fetched
+`/api/sessions/undefined`. The wire now carries `target` (`Link::target()`, the value every surface
+routes on) beside `kind`, and the page falls back to the variant field for an older server. And the
+model and effort pills moved back from the header to the controls row, after `judged` and before the
+shell: the pane hide rules hide `#statsrow`, so with the pills there they go with the pane, which
+they did not while they sat up in the header.
+
+### An upgrade now asks whether the install it left is healthy (`#2715`)
+
+`eclipse upgrade` migrated the config and rewrote the manual and stopped there. After the swap it
+now runs `doctor --json --offline` through the new binary, prints only the findings that carry a
+fix (`warn` and `problem`), and raises an `upgrade:<version>:doctor` notice so someone who was not
+watching the terminal sees it. Never fatal — the swap happened — and `--check` and `--dry-run` write
+nothing.
+
+### What the tool schemas cost, and a plugin index (`#2714`, `#2713`)
+
+The tool registry is the largest thing in a fresh request — 22 tools and 29,900 bytes of schema
+against 3,896 chars of system prompt on a stock install — and nothing said so. `eclipse tools list`
+grows a `BYTES` column and a total in its header, `eclipse context show` prints the block's size
+beside the other budgets, and `docs/TECHNICAL.md` documents the measured `defer-heavy` sets, split
+into a stock list and a plugin list because a stock install does not have most of a loaded box's
+heavy tools. And a **plugin index**: one JSON file at a URL naming installable plugins and their
+versions, with `eclipse plugins index add|list|remove`, `eclipse plugins search`, and
+`eclipse plugins install <name>[@<pin>]`; a compatibility claim this build does not satisfy refuses,
+a range it cannot read is a note, and the index is a pointer list and never a trust signal.
+
 ## [0.41.4] — 2026-12-27
 
 A repair release: opening a session that had written files took seconds, from the dashboard and
