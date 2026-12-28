@@ -161,10 +161,14 @@ when it finds something (`#2715`); `eclipse tools list` says what each schema co
 `docs/TECHNICAL.md` documents the measured `defer-heavy` sets (`#2714`); and a plugin index lets a
 plugin be found, searched and installed by name (`#2713`). Config shape does not move (**39**).
 
-Two things remain open and neither is started: the Android app has its own client-side markdown
-twin (`MdParse.kt`) that does not know tables, list depth or the emphasis flags yet, so it needs
-its own PR to stay in step with the Rust wire; and nothing checks that the four crates on crates.io
-match the newest tag, which last slipped for five releases.
+One thing remains open and it is not started: nothing checks that the four crates on crates.io
+match the newest tag. 0.41.5 was published by hand (`cargo publish` for `eclipse-core`,
+`eclipse-web`, `eclipse-gateway` and `eclipse-cli` from a checkout at the tag) and proved with
+`cargo install eclipse-cli --version 0.41.5`; the gap that let five releases slip
+(0.37.11–0.37.15) is still a gap — no check compares `max_version` on the registry with the tag.
+
+The Android twin caught up with the same release (eclipse-android PR #149): pipe tables, nested
+list depth and emphasis as flags on the span, matching `md.rs`.
 
 **0.41.4 is released**: a session that had written files opened in seconds instead of instantly —
 each stored `write_file` row re-ran a `git diff` over the whole snapshot to draw its diff, and drew
