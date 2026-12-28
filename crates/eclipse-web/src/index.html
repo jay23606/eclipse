@@ -907,9 +907,20 @@
   .msg.md .md-h1 { font-size: 17px; font-weight: 600; color: var(--accent); }
   .msg.md .md-h2 { font-size: 15.5px; font-weight: 600; color: var(--accent); }
   .msg.md .md-h3, .msg.md .md-h4 { font-weight: 600; color: var(--fg); }
-  /* `#2718`: a table row is one line of cells; the head is heavier and the row under it has a rule. */
-  .msg.md .md-table-row { display: block; }
-  .msg.md .md-table-head { font-weight: 600; border-bottom: 1px solid var(--line); }
+  /* `#2718`, `#2746`: a table row is one line of cells; the head is heavier and the row under it
+     has a rule — and the cells of one table are *columns*, not a paragraph. A row is
+     `display:contents`, so every cell of the whole table is an item of the one grid its `.md-table`
+     box declares: the tracks are computed once, so a cell's edge lands on the same x on every row.
+     A `display:block` row could not do that — each row was its own line of proportional text, and
+     the pipe sat wherever that row's text happened to end. */
+  .msg.md .md-table { display: grid; margin: 6px 0 8px; column-gap: 14px;
+    justify-content: start; max-width: 100%; }
+  .msg.md .md-table-row { display: contents; }
+  .msg.md .md-cell { min-width: 0; padding: 3px 0;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+  .msg.md .md-table-head { font-weight: 600; }
+  .msg.md .md-table-head .md-cell { border-bottom: 1px solid var(--line); }
   /* `#2720`: a nested list item is indented by its depth, drawn as the tree the parse named. */
   .msg.md .md-li-1 { padding-left: 14px; }
   .msg.md .md-li-2 { padding-left: 28px; }
@@ -3282,6 +3293,54 @@
     return out;
   }
 
+  // `#2746`: a table row's spans are *cells* separated by a `bar` span the parse put there — the
+  // ` │ ` is ours, never model text. Splitting on the kind and not on the glyph is the whole point:
+  // a cell that happens to contain a `│` is one cell, and a surface that searched for the character
+  // would split that column in two.
+  function mdCells(line) {
+    const cells = [[]];
+    for (const span of line.spans || []) {
+      const kind = span.kind && span.kind !== 'plain' ? mdKind(span.kind)[0] : 'plain';
+      if (kind === 'bar') cells.push([]);
+      else cells[cells.length - 1].push(span);
+    }
+    return cells;
+  }
+
+  // One cell of the grid: its spans, and the alignment the delimiter row asked for. The alignment
+  // is the *column's*, and every row of a column carries the same one, so per-cell is enough.
+  function mdCell(spans, align) {
+    const cell = document.createElement('div');
+    cell.className = 'md-cell';
+    if (align) cell.style.textAlign = align;
+    for (const span of spans) cell.appendChild(mdSpan(span));
+    return cell;
+  }
+
+  // The grid a table's rows belong to: the last box of the bubble, looking past the streaming
+  // tail, because a row that arrives mid-stream must join the table above it rather than start a
+  // second grid — two grids is two sets of column edges, which is the bug this is fixing.
+  function lastMdTable(el) {
+    for (let i = el.children.length - 1; i >= 0; i--) {
+      const child = el.children[i];
+      if (child.classList.contains('md-tail')) continue;
+      return child.classList.contains('md-table') ? child : null;
+    }
+    return null;
+  }
+
+  // One `grid-template-columns` per table, never per row: `repeat(n, auto)` sizes each track to the
+  // widest cell of that column across *every* row of the grid, which is what puts a cell's edge on
+  // the same x on each of them. A row that names more columns than the head widens the grid rather
+  // than overflowing it.
+  function mdColumns(grid, columns) {
+    if (!columns) return;
+    const have = Number(grid.dataset.cols || 0);
+    if (columns <= have) return;
+    grid.dataset.cols = String(columns);
+    grid.style.gridTemplateColumns = 'repeat(' + columns + ', auto)';
+  }
+
   function mdLine(el, line) {
     const st = mdState(el);
     const parts = mdKind(line.kind);
@@ -3337,14 +3396,28 @@
     }
     if (name === 'fence_end') { st.pre = null; return; }
     if (name === 'table') {
-      // `#2718`: a GFM pipe table, whose head row is bold and whose cells carry their own
-      // alignment from the delimiter row. The parse owns the rule, not this page.
+      // `#2718`, `#2746`: a GFM pipe table, whose head row is bold and whose cells carry their own
+      // alignment from the delimiter row. The parse owns the rule, not this page — and it owns the
+      // *cells* too: ` │ ` is a `bar` span the parse put there, never a glyph to search for, so the
+      // row is split back into its cells on the span kind (`mdCells`).
       const aligns = (value && value.align) || [];
+      const cells = mdCells(line);
       const row = document.createElement('div');
       row.className = 'md-line md-table-row' + (value && value.head ? ' md-table-head' : '');
-      for (const span of line.spans) row.appendChild(mdSpan(span));
-      if (aligns.length) row.dataset.align = aligns.join(',');
-      el.appendChild(row);
+      cells.forEach((cell, i) => row.appendChild(mdCell(cell, aligns[i])));
+      // The grid is the *table's*, not the row's: one `grid-template-columns` for every row is
+      // what makes a column's edge land on the same x on each of them. Rows are already
+      // consecutive here, so the wrapper is opened by the head row and reused by the rows under
+      // it — and a table the transcript was resumed in the middle of, with no head row, still
+      // gets a wrapper rather than a grid that has nowhere to live.
+      let grid = lastMdTable(el);
+      if (!grid || (value && value.head)) {
+        grid = document.createElement('div');
+        grid.className = 'md-table';
+        el.appendChild(grid);
+      }
+      grid.appendChild(row);
+      mdColumns(grid, Math.max(aligns.length, cells.length));
       return;
     }
     const row = document.createElement('div');

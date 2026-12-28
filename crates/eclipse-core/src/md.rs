@@ -445,6 +445,30 @@ fn table_spans(cells: &[String]) -> Vec<Span> {
     out
 }
 
+/// The cells of one table row, split at the ` │ ` separators [`table_spans`] put between them
+/// (`#2746`).
+///
+/// The parse keeps a row as one run of spans, which is what a surface that draws no columns reads
+/// — and that was the whole of every surface, so a table arrived as a paragraph with pipes
+/// floating wherever each row's own text ended. A surface that draws a *column* needs the cells
+/// back, and it must not recover them by searching for the `│` glyph: the glyph is ours, and a
+/// cell that happened to contain one would split a column in two.
+///
+/// Splitting on [`Kind::Bar`] is total and exact, because the parse emits that kind in a table row
+/// for the separator and for nothing else — `inline` never produces one, which
+/// `a_table_row_splits_back_into_its_cells` asserts.
+pub fn table_cells_of(line: &Line) -> Vec<Vec<Span>> {
+    let mut cells: Vec<Vec<Span>> = vec![Vec::new()];
+    for span in &line.spans {
+        if span.kind == Kind::Bar {
+            cells.push(Vec::new());
+        } else if let Some(cell) = cells.last_mut() {
+            cell.push(span.clone());
+        }
+    }
+    cells
+}
+
 fn fence_open(trimmed: &str) -> Option<(char, usize, String)> {
     let ch = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = trimmed.chars().take_while(|&c| c == ch).count();
@@ -1837,6 +1861,52 @@ mod tests {
                 head: true
             }
         );
+    }
+
+    /// `#2746`: a row splits back into its cells on the span kind, never on the glyph — so a cell
+    /// that contains a `│` of its own is still one cell, and a surface can draw columns.
+    #[test]
+    fn a_table_row_splits_back_into_its_cells() {
+        let lines = parse("| a | b |\n|---|---|\n| 2 | 3 |\n| 日本 | 5 |");
+        let head = table_cells_of(&lines[0]);
+        assert_eq!(head.len(), 2);
+        assert_eq!(
+            head[0].iter().map(|s| s.text.as_str()).collect::<String>(),
+            "a"
+        );
+        assert_eq!(
+            head[1].iter().map(|s| s.text.as_str()).collect::<String>(),
+            "b"
+        );
+        // A cell's own markdown is still in the cell as spans, not flattened to text.
+        let lines = parse("| **bold** and `code` | x |\n|---|---|");
+        let cells = table_cells_of(&lines[0]);
+        assert!(cells[0].iter().any(|s| s.style.strong && s.text == "bold"));
+        assert!(cells[0]
+            .iter()
+            .any(|s| s.kind == Kind::Code && s.text == "code"));
+        // The ` │ ` separator is a `Bar` span and nothing else is: inline never produces one, which
+        // is what makes the split exact rather than a guess about the character.
+        for line in parse("a │ b\n\n| a │ b |\n\n```\nx │ y\n```") {
+            if !matches!(line.kind, LineKind::Table { .. }) {
+                assert!(
+                    line.spans.iter().all(|s| s.kind != Kind::Bar),
+                    "an inline bar outside a table row: {:?}",
+                    line.spans
+                );
+            }
+        }
+        // A one-column table is one cell, not zero and not two.
+        let lines = parse("| only |\n|---|\n| one |");
+        assert_eq!(table_cells_of(&lines[0]).len(), 1);
+        assert_eq!(table_cells_of(&lines[1]).len(), 1);
+        // Every cell of every row: the width a column is padded to comes from these.
+        let lines = parse("| a | b |\n|---|---|\n| 日本 | 5 |");
+        let second: String = table_cells_of(&lines[1])[0]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(second, "日本");
     }
 
     /// `#2718`: a pipe row with no delimiter row under it is prose, as it was before — a reply
