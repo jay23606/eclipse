@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.8] — 2026-12-28
+
+A repair release: the stats row sometimes read `ctx 189K tokens · no budget` — no bar, no
+denominator — and turns on a pinned route compacted against nothing. No config key
+moves, so the config shape does not move and this build ships **39**.
+
+### A pinned run learns its own route's window (`#2750`)
+
+The context window belief is held per `endpoint|model` and lives only in memory, and every probe
+that filled it ran off the run path: at startup for the lane's key, on a `/model` pick, or on a pin
+written from the dashboard. A session pin is a store row that outlives the process, so after a
+gateway restart nothing had asked the pinned route, and every turn until something else probed read
+`ctx N tokens · no budget` on the stats row and wrote `window_tokens: null` on its cost row — 2678
+turn rows and 26 sessions in the live store carried it. Worse than the missing bar:
+`context_window() == 0` makes `context_budget()` 0, so `compact_at` had nothing to take a share of
+and a 1M-window model ran uncompacted. `run_pinned` now learns the window before the first turn,
+with the pin already in scope so the probe asks the route that will actually answer. Only for a
+pin, only when no window is known for the key, and only once per key — a silence is an answer too,
+and the startup and pick probes now record the key they asked, so a run never re-asks what the
+process already knows.
+
 ## [0.41.7] — 2026-12-28
 
 A repair release: a GFM pipe table is a table on every surface that draws markdown, not a block of
