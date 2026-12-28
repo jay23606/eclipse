@@ -643,6 +643,12 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         if !opts.check {
             migrate_config(term, &marker.prefix)?;
             refresh_manual(term, &marker.prefix)?;
+            // `#2715`: the config can be a shape behind with no binary moved, and that is exactly
+            // what `doctor` names. `--check` stays a question and writes nothing.
+            if !opts.dry_run {
+                let version = marker.version.clone().unwrap_or_default();
+                doctor_after_upgrade(term, &marker.prefix, &version, sessions_dir(setup))?;
+            }
         }
         return Ok(Verdict::Current);
     }
@@ -779,7 +785,153 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         )?;
     }
     refresh_manual(term, &marker.prefix)?;
+    // `#2715`: after the swap, say whether the install is healthy. Never fatal — the binaries are
+    // in place and the upgrade has succeeded whatever `doctor` finds.
+    let version = marker.version.clone().unwrap_or_default();
+    doctor_after_upgrade(term, &marker.prefix, &version, sessions_dir(setup))?;
     Ok(Verdict::Upgraded)
+}
+
+/// `#2715`: after the swap, ask whether the install is now *healthy* — and say so.
+///
+/// `eclipse upgrade` migrated the config and rewrote the manual; neither of those is a check.
+/// The two commands that would answer are the two a person has to remember to run (`eclipse
+/// config check --strict`, `eclipse doctor`), and a release that retires a key or bumps the shape
+/// is exactly the moment the install can be in a state `doctor` would call unhealthy.
+///
+/// Through the **new** binary, the way `migrate_config` is: the process running this is the build
+/// being replaced, and a finding its own `doctor` invented says nothing about the build now
+/// installed. `--offline` because an upgrade must not wait on a down endpoint, and `--json` so the
+/// rows are read rather than guessed at from prose.
+///
+/// Never fatal: an upgrade whose binaries were swapped has succeeded. `--check` and `--dry-run`
+/// call nothing — a question is not a run (`#601`).
+pub(crate) fn doctor_after_upgrade(
+    term: &mut Term,
+    prefix: &Path,
+    version: &str,
+    sessions: &Path,
+) -> Result<usize> {
+    let binary = prefix.join("bin").join("eclipse");
+    if !binary.is_file() {
+        return Ok(0);
+    }
+    let out = match std::process::Command::new(&binary)
+        .args(["doctor", "--json", "--offline"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            writeln!(
+                term.out,
+                "{} could not run {} doctor: {e}",
+                term.style.yellow("warning:"),
+                binary.display()
+            )?;
+            return Ok(0);
+        }
+    };
+    // Any exit code is read: `doctor` answers `1` when it has a problem to report, and the JSON
+    // body is what says what it found. A build that answers something else (a binary that cannot
+    // run its own `doctor`, an older one that has no `--offline`) is not a finding of this
+    // upgrade — the upgrade already succeeded.
+    let body = String::from_utf8_lossy(&out.stdout);
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return Ok(0);
+    };
+    let findings = parsed
+        .get("findings")
+        .and_then(|f| f.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // Only what a `doctor` run can act on: `ok` and `note` carry no `fix:`, and a post-upgrade
+    // screen that printed thirty of them is one nobody reads.
+    let loud: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.get("level").and_then(|l| l.as_str()),
+                Some("warn") | Some("problem")
+            )
+        })
+        .collect();
+    if loud.is_empty() {
+        writeln!(
+            term.out,
+            "  {} nothing to report",
+            term.style.dim("doctor:")
+        )?;
+        return Ok(0);
+    }
+    writeln!(
+        term.out,
+        "  {} {} finding(s):",
+        term.style.yellow("doctor:"),
+        loud.len()
+    )?;
+    for f in &loud {
+        let level = f.get("level").and_then(|l| l.as_str()).unwrap_or("warn");
+        let area = f.get("area").and_then(|a| a.as_str()).unwrap_or("");
+        let detail = f.get("detail").and_then(|d| d.as_str()).unwrap_or("");
+        let coloured = if level == "problem" {
+            term.style.red("problem")
+        } else {
+            term.style.yellow("warn")
+        };
+        writeln!(term.out, "    {coloured}  {area:<10} {detail}")?;
+    }
+    writeln!(
+        term.out,
+        "    {} `eclipse doctor` for every finding, `eclipse doctor --fix` for the repairs that          are safe unattended",
+        term.style.dim("fix:")
+    )?;
+    // The notice is what a person who was not watching the terminal sees: one row per upgraded
+    // version, because that is the identity of the fact (`#2705`).
+    raise_doctor_notice(
+        sessions,
+        version,
+        loud.len(),
+        loud.iter()
+            .any(|f| f.get("level").and_then(|l| l.as_str()) == Some("problem")),
+    );
+    Ok(loud.len())
+}
+
+/// Where this install keeps its sessions, from the setup the caller resolved.
+fn sessions_dir(setup: &Setup) -> &Path {
+    setup
+        .session_dirs
+        .first()
+        .map(PathBuf::as_path)
+        .unwrap_or_else(|| Path::new(""))
+}
+
+/// Raise the `upgrade:<version>:doctor` notice, best effort.
+///
+/// One notice per upgraded version, deduped by the id: `raise_notices` folds a second raise into
+/// the first row rather than adding one. Nothing is written on a box with no store, for the same
+/// reason a cron tick leaves `state/` as it found it.
+fn raise_doctor_notice(sessions: &Path, version: &str, count: usize, problem: bool) {
+    use eclipse_core::notice::{Notice, Severity, SOURCE_UPGRADE};
+    // The store the caller already resolved, never the host's config: `upgrade` runs with the
+    // caller's environment and a test's scratch home must stay untouched.
+    let dir = sessions.to_path_buf();
+    if !eclipse_core::session::db_path(&dir).exists() {
+        return;
+    }
+    let severity = if problem {
+        Severity::Bad
+    } else {
+        Severity::Warn
+    };
+    let notice = Notice::new(
+        format!("upgrade:{version}:doctor"),
+        severity,
+        SOURCE_UPGRADE,
+        format!("Upgrade to {version} left {count} finding(s) in `eclipse doctor`"),
+        eclipse_core::maintenance::now() * 1000,
+    );
+    let _ = eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);
 }
 
 /// Bring the config forward, with the **new** binary.
@@ -1157,6 +1309,173 @@ mod tests {
             "and the page it wrote is named: {}",
             String::from_utf8_lossy(&out)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stub install whose `eclipse` answers `doctor --json --offline` with the given body, and
+    /// writes its arguments to `<dir>/args.txt` so the test can see what was asked.
+    fn stub_install(stamp: &str, doctor_json: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("eclipse-doctor-{}-{stamp}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let body = dir.join("doctor.json");
+        std::fs::write(&body, doctor_json).unwrap();
+        let script = dir.join("bin").join("eclipse");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncat {}\nexit 0\n",
+                dir.join("args.txt").display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    /// `#2715`: an upgrade used to swap the binaries, migrate and stop. Nothing asked whether the
+    /// install it left was healthy — and the two commands that answer are the two a person has to
+    /// remember. `doctor` is run after the swap, through the new binary, and only what carries a
+    /// fix is printed: a screen of `note` rows is one nobody reads.
+    #[test]
+    fn the_upgrade_asks_doctor_after_the_swap_and_prints_only_what_it_can_fix() {
+        let _serial = crate::repl::serial();
+        let stamp = "a";
+        let dir = stub_install(
+            stamp,
+            r#"{"findings":[
+                {"level":"ok","area":"config","detail":"loads","fix":null},
+                {"level":"note","area":"layout","detail":"a directory is missing","fix":null},
+                {"level":"warn","area":"config","detail":"config_version 39 is behind this build",
+                 "fix":"eclipse config migrate"},
+                {"level":"problem","area":"plugins","detail":"`pdf-tools` declares api = 1",
+                 "fix":"eclipse plugins update pdf-tools"}
+            ]}"#,
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        let sessions = dir.join("sessions");
+        let count = doctor_after_upgrade(&mut term, &dir, "0.41.9", &sessions).expect("asked");
+        let said = String::from_utf8_lossy(&out).to_string();
+        assert_eq!(
+            count, 2,
+            "warn and problem are the findings with a fix: {said}"
+        );
+        assert!(
+            said.contains("doctor:") && said.contains("2 finding(s)"),
+            "{said}"
+        );
+        assert!(said.contains("config_version 39"), "{said}");
+        assert!(said.contains("pdf-tools"), "{said}");
+        assert!(
+            !said.contains("a directory is missing"),
+            "a `note` has no fix and is not worth a line: {said}"
+        );
+        assert!(
+            said.contains("eclipse doctor --fix"),
+            "the way to the repairs is named: {said}"
+        );
+        // Asked of the new binary, and asked offline: an upgrade must not wait on an endpoint.
+        let asked = std::fs::read_to_string(dir.join("args.txt")).unwrap_or_default();
+        assert_eq!(asked.trim(), "doctor --json --offline", "{asked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2715`: a healthy install says so in one line, and an upgrade that finds nothing to
+    /// report still succeeds — a doctor finding never turns a swap into a failure.
+    #[test]
+    fn a_doctor_run_that_finds_nothing_loud_says_so_and_raises_no_notice() {
+        let _serial = crate::repl::serial();
+        let dir = stub_install(
+            "b",
+            r#"{"findings":[{"level":"ok","area":"config","detail":"loads","fix":null}]}"#,
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        let count =
+            doctor_after_upgrade(&mut term, &dir, "0.41.9", &dir.join("sessions")).expect("asked");
+        assert_eq!(count, 0);
+        let said = String::from_utf8_lossy(&out).to_string();
+        assert!(said.contains("nothing to report"), "{said}");
+        // No store, so no notice — and the call is still not a failure.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2715`: a binary that cannot answer its own `doctor` is not a failed upgrade. The swap
+    /// happened; the check is a courtesy.
+    #[test]
+    fn a_doctor_that_cannot_run_does_not_fail_the_upgrade() {
+        let _serial = crate::repl::serial();
+        let dir = std::env::temp_dir().join(format!("eclipse-doctor-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        // No binary at all: nothing to ask, nothing written, no error.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        let count = doctor_after_upgrade(&mut term, &dir, "0.41.9", &dir.join("sessions"))
+            .expect("never fatal");
+        assert_eq!(count, 0);
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2715`: the notice is raised for the version that was installed, deduped by id, and only
+    /// when there is a store to write to.
+    #[test]
+    fn the_doctor_notice_is_raised_for_the_version_and_deduped_by_id() {
+        let _serial = crate::repl::serial();
+        let dir = std::env::temp_dir().join(format!("eclipse-docnotice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let store = eclipse_core::session::SessionStore::new(sessions.clone());
+        // The store opens lazily; this read is what creates the file a notice can go into.
+        assert!(store.notices().expect("the store opens").is_empty());
+
+        raise_doctor_notice(&sessions, "0.41.9", 2, false);
+        raise_doctor_notice(&sessions, "0.41.9", 2, false);
+        let feed = store.notices().expect("the feed reads");
+        assert_eq!(feed.len(), 1, "one notice per upgraded version: {feed:?}");
+        assert_eq!(feed[0].id, "upgrade:0.41.9:doctor");
+        assert_eq!(feed[0].severity, eclipse_core::notice::Severity::Warn);
+        assert_eq!(feed[0].source, eclipse_core::notice::SOURCE_UPGRADE);
+        // The second raise is the same notice, not a second row. `raise_notices` only moves the
+        // count on a genuinely newer occurrence, and both calls landed in the same millisecond.
+        assert!(feed[0].count >= 1, "{:?}", feed[0]);
+
+        raise_doctor_notice(&sessions, "0.42.0", 1, true);
+        let feed = store.notices().expect("the feed reads");
+        assert_eq!(feed.len(), 2, "a new version is a new fact");
+        let problem = feed
+            .iter()
+            .find(|n| n.id == "upgrade:0.42.0:doctor")
+            .unwrap();
+        assert_eq!(problem.severity, eclipse_core::notice::Severity::Bad);
+
+        // A box with no store writes nothing, and says nothing about it.
+        raise_doctor_notice(&dir.join("nope"), "0.43.0", 1, true);
+        assert!(!dir.join("nope").exists(), "no store, no file created");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

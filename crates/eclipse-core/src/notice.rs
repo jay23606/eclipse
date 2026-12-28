@@ -57,6 +57,8 @@ pub type Source = String;
 /// The sources this build writes itself, so a surface can name them the same way twice.
 pub const SOURCE_CRON: &str = "cron";
 pub const SOURCE_TURN: &str = "turn";
+/// `#2715`: an install that an upgrade left with something `eclipse doctor` would call unhealthy.
+pub const SOURCE_UPGRADE: &str = "upgrade";
 
 /// One notice: what happened, how bad it is, and where to go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
