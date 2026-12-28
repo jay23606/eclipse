@@ -106,6 +106,13 @@ pub fn run(
             // `#602`: the release channel never rewrote the manual, so an install that only ever
             // upgraded from tarballs kept the page the tarball shipped with.
             crate::upgrade::refresh_manual(term, &marker.prefix)?;
+            let version = marker.version.clone().unwrap_or_default();
+            let sessions = setup
+                .session_dirs
+                .first()
+                .map(std::path::PathBuf::as_path)
+                .unwrap_or_else(|| std::path::Path::new(""));
+            crate::upgrade::doctor_after_upgrade(term, &marker.prefix, &version, sessions)?;
         }
         return Ok(Verdict::Current);
     }
@@ -219,6 +226,15 @@ pub fn run(
         // `#602`: the release channel never rewrote the manual, so an install that only ever
         // upgraded from tarballs kept the page the tarball shipped with.
         crate::upgrade::refresh_manual(term, &marker.prefix)?;
+        // `#2715`: and whether the install the swap produced is healthy. `doctor` answers, and a
+        // finding is a notice, never a failed upgrade.
+        let version = marker.version.clone().unwrap_or_default();
+        let sessions = setup
+            .session_dirs
+            .first()
+            .map(std::path::PathBuf::as_path)
+            .unwrap_or_else(|| std::path::Path::new(""));
+        crate::upgrade::doctor_after_upgrade(term, &marker.prefix, &version, sessions)?;
     }
     // The unpacked tree is scaffolding either way; the tarball is the only trace worth keeping,
     // and it is not worth keeping.
@@ -1546,8 +1562,9 @@ mod tests {
         assert!(out.contains("already up to date"), "{out}");
         assert_eq!(
             i.calls().trim(),
-            "config migrate\nconfig docs",
-            "the config catches up, and the manual is the new binary's, even when no binary moved"
+            "config migrate\nconfig docs\ndoctor --json --offline",
+            "the config catches up, the manual is the new binary's, and `doctor` says whether the \
+             install is healthy — even when no binary moved (#2715)"
         );
 
         // `--check` is a question and writes nothing.
@@ -1569,8 +1586,9 @@ mod tests {
         assert_eq!(verdict.unwrap(), Verdict::Upgraded, "out: {out} err: {err}");
         assert_eq!(
             i.calls().trim(),
-            "config migrate\nconfig docs",
-            "the binary that was just installed brings the file forward and writes the manual: {out}"
+            "config migrate\nconfig docs\ndoctor --json --offline",
+            "the binary that was just installed brings the file forward, writes the manual and \
+             answers for its own health (#2715): {out}"
         );
     }
 
