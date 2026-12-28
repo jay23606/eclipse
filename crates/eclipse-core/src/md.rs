@@ -264,12 +264,12 @@ impl Parser {
                 )];
             }
         }
-        if let Some(cells) = table_row(line) {
+        if table_row(line).is_some() {
             // Hold it: this line is a table's header or it is prose, and only the next line knows.
-            let mut out = self.flush().into_iter().collect::<Vec<_>>();
+            // Anything already held is prose now, and comes back ahead of the row going in.
+            let out: Vec<Line> = self.flush().into_iter().collect();
             self.held = Some(line.to_string());
-            let _ = cells;
-            return out.drain(..).collect();
+            return out;
         }
         let mut out: Vec<Line> = self.flush().into_iter().collect();
         if let Some((ch, len, info)) = fence_open(trimmed) {
