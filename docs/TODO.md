@@ -17,6 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.8**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release: a pinned session's run
+  now learns its own route's context window before its first turn (`#2750`), so a restarted gateway
+  no longer runs pinned turns at `ctx N tokens · no budget` and no longer compacts against nothing.
+  Config shape unchanged: **39**.
 - **0.41.7**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair release: a GFM pipe table was
   drawn as a block of text with pipes in it on every surface, and is now columns — a grid in the
@@ -104,6 +109,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.8** | A repair release: the stats row read `ctx 189K tokens · no budget` (no bar, no denominator) after a gateway restart, and pinned turns compacted against nothing. The window belief is per `endpoint|model` and in memory only, and every probe that filled it ran off the run path — startup for the lane's key, a `/model` pick, a dashboard pin — so a session pin, which is a store row that outlives the process, had no window until something else probed; `context_window() == 0` then makes `context_budget()` 0 as well. `run_pinned` now learns the window before the first turn with the pin in scope, once per key, and the startup and pick probes record the key they asked (`#2750`) — config shape does not move (**39**) |
 | **0.41.7** | A repair release: a GFM pipe table was drawn as a block of text with pipes in it on every surface — one run of prose per row, the ` │ ` floating wherever that row's text ended, and the column alignment the delimiter row asked for parked in a `dataset` no CSS rule read. `md::table_cells_of` now splits a row back into its cells on the `Bar` span kind (never on the glyph, so a cell containing `│` is one cell) and every surface draws columns: one `.md-table` grid per table in the dashboard with `display:contents` rows and `text-align` per cell, padded columns at the pane's width in the interface, and the same at stdout's terminal width in the printer — a table wider than the width it has stays as the parse wrote it, and a table's rows are buffered until the table ends because a column width belongs to the whole table (`#2746`) — config shape does not move (**39**) |
 | **0.41.6** | A one-line repair: `#2717` moved the model and effort pills back to the controls row, which sits above the composer, but their menus stayed anchored to `top:calc(100% + 6px)` and dropped down over the box being typed into. They now hang from the pill's own bottom edge (`bottom:calc(100% + 6px)`), the rule `#cmdmenu` and `#attachmenu` already use — config shape does not move (**39**) |
 | **0.41.5** | A feature release: the markdown parser four surfaces draw from gained GFM pipe tables (a row is held one line until the `|---|` under it settles it; `LineKind::Table { align, head }`), nested list depth (`LineKind::ListItem { depth }`), backslash escapes, and a real CommonMark emphasis pass with emphasis as a `Style` flag on the span rather than a `Kind` — so a link's label can be bold and the target beside it stays plain (`#2718`–`#2725`); the dashboard's notice button opens its session again (`link.target` on the wire) and the model and effort pills are back on the controls row (`#2716`, `#2717`); an upgrade runs `doctor --offline` through the new binary after the swap and raises an `upgrade:<version>:doctor` notice (`#2715`); `eclipse tools list` reports each schema's byte cost and `docs/TECHNICAL.md` carries the measured `defer-heavy` sets (`#2714`); and a plugin index — one JSON file at a URL — adds `plugins index add\|list\|remove`, `plugins search` and `plugins install <name>[@<pin>]` (`#2713`) — config shape does not move (**39**) |
@@ -163,6 +169,11 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.8 is released**: a repair release — a pinned session's run now learns its own route's
+context window before its first turn, so the stats row no longer reads `no budget` after a gateway
+restart and compaction has a window to take its share of (`#2750`). Config shape does not move
+(**39**).
 
 **0.41.7 is released**: a repair release — a GFM pipe table was drawn as a block of text with pipes
 in it on every surface, and is now columns: a grid in the dashboard, padded columns in the interface
