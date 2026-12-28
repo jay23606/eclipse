@@ -4062,6 +4062,96 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
 }
 
+/// `#2714`: the advertised schemas are the largest thing in a fresh request, so the listing says
+/// what each tool costs and what the block adds up to — the number "defer this one" is a decision
+/// against. The column is the schema as it goes on the wire: name, description and parameters,
+/// JSON-encoded, counted in bytes.
+#[cfg(unix)]
+#[test]
+fn tools_list_says_what_each_schema_costs_and_what_the_block_adds_up_to() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+
+    let out = run(home.path(), &["tools", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    assert!(listed.contains("BYTES"), "no cost column:\n{listed}");
+
+    // The total is the sum of the advertised rows, and it is a real number rather than a stub.
+    let described: serde_json::Value =
+        serde_json::from_str(&stdout(&run(home.path(), &["tools", "list", "--json"]))).unwrap();
+    let rows = described.as_array().unwrap();
+    let expected: usize = rows
+        .iter()
+        .filter(|d| d["advertised"] == true)
+        .map(|d| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": d["name"],
+                    "description": d["description"],
+                    "parameters": d["parameters"],
+                }
+            })
+            .to_string()
+            .len()
+        })
+        .sum();
+    assert!(
+        expected > 1000,
+        "a stock install's schemas are tens of kilobytes, not nothing: {expected}"
+    );
+    assert!(
+        listed.contains(&format!("{expected} bytes of schema advertised")),
+        "the header does not carry the total the rows add up to {expected}:\n{listed}"
+    );
+
+    // Every row carries a byte figure of its own, in the column the header names.
+    let header = listed
+        .lines()
+        .find(|l| l.contains("BYTES"))
+        .expect("the BYTES header");
+    let at = header.find("BYTES").unwrap();
+    let read_file = listed
+        .lines()
+        .find(|l| l.starts_with("read_file"))
+        .unwrap_or_else(|| panic!("no read_file row:\n{listed}"));
+    let digits: String = read_file[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let said: usize = digits.parse().unwrap_or(0);
+    let real = rows.iter().find(|d| d["name"] == "read_file").unwrap();
+    let real_bytes = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": real["name"],
+            "description": real["description"],
+            "parameters": real["parameters"],
+        }
+    })
+    .to_string()
+    .len();
+    assert_eq!(
+        said, real_bytes,
+        "the read_file row says {said} bytes, the schema is {real_bytes}:\n{listed}"
+    );
+
+    // And `context show` names the same total, beside the other budgets it prints.
+    let shown = stdout(&run(home.path(), &["context", "show"]));
+    assert!(
+        shown.contains("# tool schemas:") && shown.contains("bytes across"),
+        "context show does not name what the tool block costs:\n{shown}"
+    );
+    assert!(
+        shown.contains(&format!("{expected} bytes across")),
+        "context show disagrees with tools list about the total {expected}:\n{shown}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() {
@@ -4089,10 +4179,22 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
             .collect::<Vec<_>>()
             .join("\n")
     };
-    // Deferred, not disabled: the policy is untouched and the tool is still there.
+    // Deferred, not disabled: the policy is untouched and the tool is still there. `#2714` added a
+    // BYTES column between OFFERED and the description, so this reads the row's own fields rather
+    // than assuming the description follows the word `deferred` — the column is not a fixed width.
+    let shell_row = listed
+        .lines()
+        .find(|l| l.starts_with("shell "))
+        .unwrap_or_else(|| panic!("no shell row:\n{listed}"));
+    let fields: Vec<&str> = shell_row.split_whitespace().collect();
+    assert_eq!(
+        &fields[..4],
+        ["shell", "ask", "builtin", "deferred"],
+        "the policy is untouched and the tool is still there: {shell_row}"
+    );
     assert!(
-        flat(&listed).contains("shell ask builtin deferred Run a command"),
-        "{listed}"
+        shell_row.contains("Run a command"),
+        "the description is beside its own row: {shell_row}"
     );
     // One built-in is deferred and the three tools that reach it are registered: the deferred one
     // leaves the offered set and the bridge joins it, so the deltas against a plain config are +3

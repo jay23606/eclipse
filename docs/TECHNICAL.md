@@ -5054,6 +5054,30 @@ other than the built-ins adds more than 4000 chars or the total passes twenty to
 are the baseline this build is designed around, so a stock install prints the number as an `ok` and
 nothing else.
 
+**A `defer-heavy` set, and why it is two lists and not one** (`#2714`). The schema block is the
+largest thing in a fresh request — 7.67x the whole system prompt on a stock install (22 tools,
+29,900 bytes on the wire against 3,896 chars of prompt) — and `eclipse tools list` now prints a
+`BYTES` column so "defer this one" is a decision a person can make instead of a guess.
+`eclipse context show` prints the total. What that column buys is a list you paste into
+`[tools] deferred`; what it must **not** be is one list, because a stock install does not have most
+of the tools a loaded box does — measured on an empty `ECLIPSE_HOME`, 15 of the author's 24 heavy
+tools are absent.
+
+- **Stock list** (present in every install; 7 tools, measured −14,240 of 31,220 bytes = −45.6%
+  before the three deferral tools' own 1,814 bytes, −39.8% after):
+  `cronjob_manage`, `flares`, `docs`, `session_search`, `skill_manage`, `script`, `plan`.
+- **Plugin list** (added only where the plugin is installed): `generate_music`, `generate_video`,
+  `generate_image`, `speak`, the five `browser_*`, the three `worker_*`, `transcribe`,
+  `transcribe_file`, `audio_understand`.
+
+The per-turn tools stay advertised: `read_file`, `shell`, `write_file`, `patch`, `search_files`,
+`execute_code`, `fetch`, `memory`, `skill_view`, `skill_search`, `view_image`, `diagnostics`,
+`process`, plus `web_search` where a plugin provides it, and the three deferral tools. A wrong
+defer costs one extra `tool_search` turn, which is why the starting set avoids what a working turn
+leans on. This is a **config list the operator edits, never a forced default**: a box whose plugin
+lane *is* the work must not have `generate_video` hidden, and deferring touches no part of the
+trust model — `tools.rs::defer` sets `deferred = true` on an entry that keeps everything else.
+
 `tool_call` dispatches through `ToolRegistry::dispatch_scoped`, the same funnel the loop uses:
 `disabled`, `deny`, `before_tool` hooks, the approval prompt on the *inner* tool's
 `describe_call`, `call_scoped`, the output cap, `after_tool`. It gets the registry from
