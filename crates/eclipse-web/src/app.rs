@@ -6252,7 +6252,14 @@ fn notice_json(n: &eclipse_core::notice::Notice) -> serde_json::Value {
         "title": n.title,
         "headline": n.headline(),
         "body": n.body,
-        "link": n.link,
+        // `#2716`: `Link` serialises as `{"kind":"session","id":"…"}` — the variant's own field
+        // name, which no surface can guess. `target()` is the value every surface routes on, so it
+        // travels as its own key beside the tag rather than as a name the page has to know.
+        "link": n.link.as_ref().map(|l| json!({
+            "kind": l.kind_str(),
+            "target": l.target(),
+            "link": l,
+        })),
         "at_ms": n.at_ms,
         "ack_ms": n.ack_ms,
         "count": n.count,
@@ -16491,6 +16498,51 @@ mod tests {
         );
     }
 
+    /// `#2716`: a notice's link carries the `target` every surface routes on. `Link` serialises
+    /// as `{"kind":"session","id":"…"}` — the variant's own field name — which the page read as
+    /// `link.target`, got `undefined`, and fetched `/api/sessions/undefined`.
+    #[tokio::test]
+    async fn a_notice_link_carries_the_target_a_surface_routes_on() {
+        use eclipse_core::notice::{Link, Notice, Severity, SOURCE_CRON};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .raise_notices(vec![
+                Notice::new(
+                    "run:interrupted",
+                    Severity::Warn,
+                    SOURCE_CRON,
+                    "interrupted",
+                    1_000,
+                )
+                .with_link(Link::Session { id: "s1".into() }),
+                Notice::new("cron:bad", Severity::Bad, SOURCE_CRON, "bad failed", 2_000).with_link(
+                    Link::Cron {
+                        job: "nightly".into(),
+                    },
+                ),
+            ])
+            .unwrap();
+
+        let r = router(Arc::new(authed(None, store, "m", None)))
+            .oneshot(get_req("/api/notices", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let cron = &body["notices"][0];
+        assert_eq!(cron["link"]["kind"], "cron");
+        assert_eq!(cron["link"]["target"], "nightly");
+        assert_eq!(
+            cron["link"]["link"]["job"], "nightly",
+            "the serialised enum still travels whole for any other reader"
+        );
+        let session = &body["notices"][1];
+        assert_eq!(session["link"]["kind"], "session");
+        assert_eq!(session["link"]["target"], "s1");
+        assert_eq!(session["link"]["link"]["id"], "s1");
+    }
+
     /// `#2701` follow-on: `/api/notices` is the feed, `unread` is the number on the dot, and
     /// `POST /api/notices/ack` is the one write — with `all` as `Mark all read`.
     ///
@@ -16914,20 +16966,32 @@ mod tests {
             !aside.contains("id=\"model\""),
             "the sidebar no longer carries a model control: {aside:.0}"
         );
+        // `#2717`: the pill is back on the controls row, after `judged` and before the shell —
+        // it is the row that already answers "what is this doing", and the pane hide rules hide
+        // `#statsrow`, so a pill there goes with the pane.
+        let row = html
+            .split("id=\"statsrow\"")
+            .nth(1)
+            .and_then(|rest| rest.split("<form id=\"form\"").next())
+            .expect("the controls row");
+        assert!(
+            row.contains("id=\"model\""),
+            "the button is on the controls row: {row}"
+        );
+        assert!(
+            row.contains("id=\"models\""),
+            "and its panel is anchored to it"
+        );
+        assert!(row.contains("role=\"menu\""), "a menu, not a panel");
         let header = html
             .split("id=\"thinkbar\"")
             .nth(1)
             .and_then(|rest| rest.split("<div id=\"notice\"").next())
             .expect("the header");
         assert!(
-            header.contains("id=\"model\""),
-            "the button is in the header: {header}"
+            !header.contains("id=\"model\"") && !header.contains("id=\"effort\""),
+            "the two settings left the header again: {header}"
         );
-        assert!(
-            header.contains("id=\"models\""),
-            "and its panel is anchored to it"
-        );
-        assert!(header.contains("role=\"menu\""), "a menu, not a panel");
 
         // The effort picker is its own menu now: the button carries the level in force and opens
         // the switch and the route's levels; the model list names models and nothing else.
@@ -22222,19 +22286,34 @@ mod tests {
         // move, read against the header: the rail's toggle first, the gateway's dot, this last.
         let bar_at = INDEX_HTML.find("id=\"thinkbar\"").expect("the header row");
         let gw_at = INDEX_HTML.find("id=\"gwbtn\"").expect("the gateway button");
-        let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
-        let effort_at = INDEX_HTML.find("id=\"effort\"").expect("the effort pill");
         assert!(
             files > bar_at && files > gw_at,
             "the pane toggle is not the header's last control"
         );
+        // `#2717`: the model and the effort went back to the controls row, so the header now
+        // carries only the gateway dot and this toggle — and `#statsrow`'s own hide rules take
+        // them with the pane, which they did not while the pills sat up here.
+        let row_at = INDEX_HTML
+            .find("id=\"statsrow\"")
+            .expect("the controls row");
+        let judge_at = INDEX_HTML.find("id=\"judge\"").expect("the judged pill");
+        let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
+        let effort_at = INDEX_HTML.find("id=\"effort\"").expect("the effort pill");
+        let jump_at = INDEX_HTML.find("id=\"jump\"").expect("the jump button");
         assert!(
-            model_at > bar_at && effort_at > bar_at && model_at < effort_at,
-            "the model and the effort sit in the header, model first"
+            model_at > row_at && effort_at > row_at,
+            "the model and the effort are on the controls row again"
         );
         assert!(
-            files > effort_at,
-            "the pane toggle is still the header's last control"
+            judge_at < model_at && model_at < effort_at && effort_at < jump_at,
+            "JUDGED, then model, then effort, then the jump button"
+        );
+        assert!(
+            !(model_at > bar_at && model_at < row_at),
+            "the model pill is still in the header: {} < {} < {}",
+            bar_at,
+            model_at,
+            row_at
         );
         // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
         assert!(
@@ -22290,7 +22369,7 @@ mod tests {
 
     /// `#2561`: the chat column's header is the phone client's — the rail's toggle before
     /// `expand all thinking`, the workspace toggle at the far right — and the settings stay on
-    /// the controls row below.
+    /// the controls row below (`#2717` put them back there after `#2561` had moved them up).
     /// The chat column runs the full width of the pane: the gutter is padding on the scroll box
     /// (`clamp(16px, 2.4vw, 40px)`), and no centred `840px` column is left anywhere in the sheet —
     /// a narrow chat was tried and the person reading it said no.
@@ -22459,24 +22538,20 @@ mod tests {
                 "{id} is in the controls row as well as the header"
             );
         }
-        // The model and the effort joined the header, between the gateway pill and the pane
-        // toggles — model then effort, the order the picker row reads in. The controls row keeps
-        // the modes and the terminal's toggle, which is its last control.
+        // `#2717`: the model and the effort are on the controls row, after `judged` and before
+        // the shell, and the header carries only the gateway dot and the workspace toggle.
         for id in ["id=\"effort\"", "id=\"model\""] {
-            assert!(header.contains(id), "{id} did not join the header");
+            assert!(row.contains(id), "{id} is not on the controls row");
+            assert!(!header.contains(id), "{id} is in the header as well");
         }
         assert!(
-            header.find("id=\"model\"").unwrap() < header.find("id=\"effort\"").unwrap(),
-            "the effort pill comes after the model it qualifies"
+            row.find("id=\"judge\"").unwrap() < row.find("id=\"model\"").unwrap()
+                && row.find("id=\"model\"").unwrap() < row.find("id=\"effort\"").unwrap()
+                && row.find("id=\"effort\"").unwrap() < row.find("id=\"jump\"").unwrap(),
+            "JUDGED, then the model, then the effort, then the jump button"
         );
         for id in ["id=\"judge\"", "id=\"termbtn\""] {
             assert!(row.contains(id), "{id} left the controls row");
-        }
-        for id in ["id=\"effort\"", "id=\"model\""] {
-            assert!(
-                !row.contains(id),
-                "{id} is in the header and the controls row"
-            );
         }
         assert!(
             row.contains("id=\"termbtn\"")
