@@ -6,6 +6,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.6] — 2026-12-28
+
+A one-line repair: the model and effort pickers dropped their menus down over the composer. No
+config key moves, so the config shape does not move and this build ships **39**.
+
+### The model and effort menus open upward again (`#2717` regression)
+
+`#2717` moved the two pills back from the header to the controls row, and that row sits *above*
+the composer. Their menus were still anchored to the pill's top edge (`top:calc(100% + 6px)`), so
+they dropped down and covered the box being typed into. The anchor is now the pill's own bottom
+edge — the rule `#cmdmenu` and `#attachmenu` already use for a control at the bottom of the
+column. The pill keeps its own right edge as the menu's, and nothing else changes.
+
 ## [0.41.5] — 2026-12-28
 
 A feature release in four parts: the markdown parser every surface draws from learned tables,
