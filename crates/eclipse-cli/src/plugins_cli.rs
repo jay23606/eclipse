@@ -23,6 +23,286 @@ fn ledger(cfg: &Config) -> Result<std::path::PathBuf> {
     Ok(cfg.state_dir(&process_env)?.join("installed.json"))
 }
 
+fn indexes_path(cfg: &Config) -> Result<std::path::PathBuf> {
+    Ok(eclipse_core::plugin_index::Sources::path(
+        &cfg.state_dir(&process_env)?,
+    ))
+}
+
+/// `#2713`: one index document, fetched through core so the reach policy is the shared one.
+async fn fetch_index(url: &str) -> Result<eclipse_core::plugin_index::Index> {
+    eclipse_core::plugin_index::fetch(url, std::time::Duration::from_secs(20))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// `eclipse plugins index add <URL>`: read it, prove it parses, remember it and its document.
+pub async fn index_add(cfg: &Config, style: &Style, url: String, as_json: bool) -> Result<()> {
+    let index = fetch_index(&url).await?;
+    let path = indexes_path(cfg)?;
+    let mut sources =
+        eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
+    let added = sources.add(&url);
+    let now = eclipse_core::maintenance::now() as i64 * 1000;
+    if let Some(source) = sources.get_mut(&url) {
+        source.read_ms = now;
+        source.index = Some(index.clone());
+    }
+    sources.save(&path).map_err(|e| anyhow::anyhow!(e))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "url": url,
+                "added": added,
+                "name": index.name,
+                "plugins": index.plugins.len(),
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "{} {} {} plugin(s)",
+        style.green(if added { "index added" } else { "index read" }),
+        style.cyan(&url),
+        index.plugins.len()
+    );
+    // The one sentence every surface that shows an index has to show: the format is checked, the
+    // claims are not.
+    println!("  {}", style.dim(eclipse_core::plugin_index::Index::warn()));
+    Ok(())
+}
+
+/// `eclipse plugins index list`: the URLs this install reads, and what each listed.
+pub fn index_list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
+    let path = indexes_path(cfg)?;
+    let sources =
+        eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&sources.indexes)?);
+        return Ok(());
+    }
+    if sources.indexes.is_empty() {
+        println!(
+            "{}",
+            style.dim("no index — `eclipse plugins index add <url>` reads one")
+        );
+        return Ok(());
+    }
+    for source in &sources.indexes {
+        let count = source.index.as_ref().map_or(0, |i| i.plugins.len());
+        let read = if source.read_ms > 0 {
+            format!("{count} plugin(s)")
+        } else {
+            "never read".to_string()
+        };
+        println!("{}  {}", style.cyan(&source.url), style.dim(&read));
+    }
+    println!();
+    println!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
+    Ok(())
+}
+
+/// `eclipse plugins index remove <URL>`: forget one index. Installed plugins are untouched.
+pub fn index_remove(cfg: &Config, style: &Style, url: &str) -> Result<()> {
+    let path = indexes_path(cfg)?;
+    let mut sources =
+        eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
+    if !sources.remove(url) {
+        bail!("no index is registered at {url}");
+    }
+    sources.save(&path).map_err(|e| anyhow::anyhow!(e))?;
+    println!("{} {}", style.green("removed index"), style.cyan(url));
+    println!(
+        "  {}",
+        style.dim("a plugin already installed from it stays where it is")
+    );
+    Ok(())
+}
+
+/// One hit across every index this install reads.
+struct Hit<'a> {
+    url: &'a str,
+    entry: &'a eclipse_core::plugin_index::Entry,
+    version: Option<&'a eclipse_core::plugin_index::Version>,
+}
+
+/// Every entry matching `query`, from the documents each index last answered with.
+fn collect<'a>(sources: &'a eclipse_core::plugin_index::Sources, query: &str) -> Vec<Hit<'a>> {
+    let mut hits = Vec::new();
+    for source in &sources.indexes {
+        let Some(index) = &source.index else { continue };
+        for entry in index.search(query) {
+            hits.push(Hit {
+                url: &source.url,
+                entry,
+                version: entry.recommended(),
+            });
+        }
+    }
+    hits
+}
+
+/// `eclipse plugins search <query>`: what exists, without already knowing its repository.
+pub fn search(cfg: &Config, style: &Style, query: &str, as_json: bool) -> Result<()> {
+    let path = indexes_path(cfg)?;
+    let sources =
+        eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
+    let hits = collect(&sources, query);
+    if as_json {
+        let rows: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "name": h.entry.name,
+                    "title": h.entry.title,
+                    "description": h.entry.description,
+                    "author": h.entry.author,
+                    "version": h.version.map(|v| v.version.clone()),
+                    "source": h.version.map(|v| v.source.clone()),
+                    "eclipse": h.version.and_then(|v| v.eclipse.clone()),
+                    "index": h.url,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        if sources.indexes.is_empty() {
+            println!(
+                "{}",
+                style.dim("no index — `eclipse plugins index add <url>` reads one")
+            );
+        } else {
+            println!("{} {}", style.dim("no plugin matches"), style.cyan(query));
+        }
+        return Ok(());
+    }
+    let width = hits
+        .iter()
+        .map(|h| h.entry.name.len())
+        .chain(std::iter::once(4))
+        .max()
+        .unwrap_or(4);
+    println!(
+        "{}",
+        style.dim(&format!(
+            "{}  {}  {}",
+            crate::ui::pad("NAME", width),
+            crate::ui::pad("VERSION", 8),
+            "DESCRIPTION"
+        ))
+    );
+    for hit in &hits {
+        println!(
+            "{}  {}  {}",
+            crate::ui::pad(&hit.entry.name, width),
+            crate::ui::pad(hit.version.map(|v| v.version.as_str()).unwrap_or("-"), 8),
+            hit.entry.description
+        );
+    }
+    println!();
+    println!(
+        "{} {}",
+        style.dim("install one with"),
+        style.cyan("eclipse plugins install <name>[@<version>]")
+    );
+    println!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
+    Ok(())
+}
+
+/// What an install-by-name resolved to: the source string `install` already takes, and the claims
+/// the index made about it (`#2713`).
+#[derive(Clone)]
+struct Resolved {
+    source: String,
+    version: String,
+    api: Option<u32>,
+    eclipse: Option<String>,
+}
+
+/// Resolve `name` or `name@version` against the indexes this install reads.
+///
+/// `Ok(None)` means "no index knows this name", which is how the caller tells a name from a path
+/// or a `git:` string without guessing: a source that is not a URL or a path is looked up.
+fn resolve_from_indexes(cfg: &Config, spec: &str) -> Result<Option<Resolved>> {
+    let path = indexes_path(cfg)?;
+    let sources =
+        eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
+    let (name, pin) = match spec.split_once('@') {
+        Some((n, v)) => (n, Some(v)),
+        None => (spec, None),
+    };
+    for source in &sources.indexes {
+        let Some(index) = &source.index else { continue };
+        let Some(entry) = index.find(name) else {
+            continue;
+        };
+        let version = match pin {
+            Some(pin) => entry.pinned(pin).ok_or_else(|| {
+                let known: Vec<&str> = entry.versions.iter().map(|v| v.version.as_str()).collect();
+                anyhow::anyhow!(
+                    "`{name}` has no version {pin} in {}; it publishes {}",
+                    source.url,
+                    known.join(", ")
+                )
+            })?,
+            None => entry.recommended().ok_or_else(|| {
+                anyhow::anyhow!("`{name}` in {} names no version to install", source.url)
+            })?,
+        };
+        return Ok(Some(Resolved {
+            source: version.source.clone(),
+            version: version.version.clone(),
+            api: version.api,
+            eclipse: version.eclipse.clone(),
+        }));
+    }
+    Ok(None)
+}
+
+/// Does a source string name a path or a git ref rather than an index entry?
+fn looks_like_a_source(spec: &str) -> bool {
+    spec.starts_with("git:")
+        || spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with('/')
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with('~')
+        || std::path::Path::new(spec).exists()
+}
+
+/// `#2713`: a compatibility claim is a refusal, not a warning.
+///
+/// `api` is checked at load already, so the index can only make the failure earlier and clearer.
+/// A range this build cannot read is a note, not a refusal — refusing on syntax it does not know
+/// would be worse than saying so.
+fn check_compat(spec: &str, res: &Resolved) -> Result<()> {
+    let build = eclipse_core::plugin_index::build_version();
+    if let Some(claim) = res.eclipse.as_deref() {
+        match eclipse_core::plugin_index::satisfies(claim, build) {
+            Some(true) => {}
+            Some(false) => bail!(
+                "`{spec}` {} declares `eclipse = \"{claim}\"` and this build is {build}: it refuses \
+                 rather than installing something that will not load",
+                res.version
+            ),
+            None => eprintln!(
+                "warning: `{spec}` {} claims `eclipse = \"{claim}\"`, which this build cannot read \
+                 — installing anyway",
+                res.version
+            ),
+        }
+    }
+    // The manifest's own `api` is checked at load — `plugins::load` refuses a plugin that declares
+    // a level this build does not read — so the index cannot refuse here without duplicating that
+    // rule. What it does is name the level in what it reports, so a mismatch is read before the
+    // load rather than after it.
+    Ok(())
+}
+
 pub fn install(
     cfg: &Config,
     style: &Style,
@@ -30,6 +310,21 @@ pub fn install(
     name: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
+    // `#2713`: a bare name (and optional `@version`) is resolved against the indexes this install
+    // reads; anything that looks like a path or a git ref goes straight through as before.
+    let mut pinned: Option<Resolved> = None;
+    let source = if looks_like_a_source(&source) {
+        source
+    } else {
+        match resolve_from_indexes(cfg, &source)? {
+            Some(res) => {
+                check_compat(&source, &res)?;
+                pinned = Some(res.clone());
+                res.source
+            }
+            None => source,
+        }
+    };
     let origin = skills_install::parse_origin(&source)?;
     let pick = match name {
         Some(name) => Pick::Named(name.to_string()),
@@ -54,10 +349,17 @@ pub fn install(
     }
     for d in done {
         println!(
-            "{} {} {}",
+            "{} {} {}{}",
             style.green("installed"),
             style.cyan(&d.entry.name),
-            style.dim(&d.entry.source)
+            style.dim(&d.entry.source),
+            pinned
+                .as_ref()
+                .map(|p| match p.api {
+                    Some(api) => format!(" ({}, plugin api {api})", p.version),
+                    None => format!(" ({})", p.version),
+                })
+                .unwrap_or_default()
         );
         for (rel, size) in &d.files {
             println!("  {:<40} {:>8} B", rel, size);
