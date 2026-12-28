@@ -186,9 +186,12 @@
   .pstop:disabled { opacity:.5; cursor:default; }
   /* `#1010`: each menu is its button's, so it hangs from the pill — a wrapper carries the position,
      and the menu's right edge is the pill's right edge whatever else the row grows. The effort
-     picker is the model picker's sibling in everything but what it lists (#264, #293). */
+     picker is the model picker's sibling in everything but what it lists (#264, #293).
+     `#2717` put the two pills back on this row, which sits *above* the composer, so the menu opens
+     upward: hanging down from here covered the box being typed into. `bottom:calc(100% + 6px)` is
+     the rule `#cmdmenu` and `#attachmenu` already use for a control at the bottom. */
   #modelwrap, #effortwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
-  #models, #effortmenu { position:absolute; right:0; top:calc(100% + 6px); z-index:30; min-width:280px;
+  #models, #effortmenu { position:absolute; right:0; bottom:calc(100% + 6px); z-index:30; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:12px; box-shadow:0 16px 40px rgb(0 0 0 / .5); }
   #models button, #effortmenu button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);

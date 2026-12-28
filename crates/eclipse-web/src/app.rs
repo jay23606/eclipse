@@ -22404,6 +22404,26 @@ mod tests {
             INDEX_HTML.contains("#modelwrap, #effortwrap { position:relative;"),
             "nothing carries the position the menu hangs from"
         );
+        // And it opens *upward*: `#2717` put the pills back on the controls row, which sits above
+        // the composer, so a menu hanging down from them covered the box being typed into. The
+        // anchor is the pill's own bottom edge, the rule `#cmdmenu` and `#attachmenu` use.
+        let menu_rule = INDEX_HTML
+            .split("#models, #effortmenu {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the model/effort menu rule");
+        assert!(
+            menu_rule.contains("bottom:calc(100% + 6px)"),
+            "the model and effort menus no longer open upward: {menu_rule}"
+        );
+        assert!(
+            !menu_rule.contains("top:calc("),
+            "a `top` anchor would put the menu back over the composer: {menu_rule}"
+        );
+        assert!(
+            menu_rule.contains("right:0"),
+            "the menu's right edge is still the pill's, whatever else the row grows: {menu_rule}"
+        );
         // The read-outs live under the composer in their own strip, so the controls row is what
         // carries the toggles and the stats have a row of their own.
         assert!(
